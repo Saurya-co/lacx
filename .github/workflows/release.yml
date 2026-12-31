@@ -82,6 +82,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'workflow_dispatch'
         with:
           key: ${{ matrix.target }}
       - name: Build release binary
