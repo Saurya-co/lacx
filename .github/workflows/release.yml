@@ -33,7 +33,11 @@ jobs:
         run: |
           if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null; then
             git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
-            git checkout --detach "refs/tags/$TAG"
+            tag_commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag '$TAG' points to '$tag_commit', not workflow commit '$GITHUB_SHA'"
+              exit 1
+            fi
           else
             status=$?
             if [ "$status" -ne 2 ]; then
@@ -49,14 +53,12 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - name: Run test suite
         run: cargo test --release --locked
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      commit: ${{ steps.meta.outputs.commit }}
 
   build:
     name: Build ${{ matrix.target }}
@@ -77,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.commit }}
+          ref: ${{ github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -89,7 +91,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.validate.outputs.version }}
-          COMMIT: ${{ needs.validate.outputs.commit }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           NAME="lacx-${VERSION}-${TARGET}"
@@ -196,7 +198,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate.outputs.tag }}
           VERSION: ${{ needs.validate.outputs.version }}
-          COMMIT: ${{ needs.validate.outputs.commit }}
+          COMMIT: ${{ github.sha }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Release (and tag) already created in the GitHub web UI: attach artifacts and notes.
