@@ -2,7 +2,7 @@ name: Release
 
 # Self-contained release workflow: tests, builds Windows + Linux binaries,
 # packages archives with checksums, and publishes a GitHub Release.
-# Triggered by pushing a vX.Y.Z tag, or manually from Actions with an existing tag.
+# Triggered by pushing a vX.Y.Z tag, or manually from Actions with a version tag.
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to build and release (e.g. v1.1.0)'
+        description: 'Version tag to build and release (e.g. v1.1.0)'
         required: true
         type: string
 
@@ -25,12 +25,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
       - name: Check tag matches Cargo.toml version
         id: meta
         env:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null; then
+            git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
+            tag_commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag '$TAG' points to '$tag_commit', not workflow commit '$GITHUB_SHA'"
+              exit 1
+            fi
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then
+              exit "$status"
+            fi
+          fi
+
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
           tag_version="${TAG#v}"
           if [ -z "$version" ] || [ "$tag_version" != "$version" ]; then
@@ -65,13 +79,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package archive and checksum
@@ -187,6 +198,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate.outputs.tag }}
           VERSION: ${{ needs.validate.outputs.version }}
+          COMMIT: ${{ github.sha }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Release (and tag) already created in the GitHub web UI: attach artifacts and notes.
@@ -196,6 +208,6 @@ jobs:
             gh release create "$TAG" \
               --title "lacx $VERSION" \
               --notes-file release-notes.md \
-              --verify-tag \
+              --target "$COMMIT" \
               dist/*
           fi
