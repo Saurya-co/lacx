@@ -1,0 +1,233 @@
+[
+ {
+  "file": "music3s-stereo.wav",
+  "preset": "fast",
+  "wav": 529244,
+  "bytes": 310872,
+  "ratio": 0.5874,
+  "enc_ms": 42,
+  "dec_ms": 15,
+  "exact": true,
+  "verify": "music3s-stereo.fast.lacx: ok (132300 fra"
+ },
+ {
+  "file": "music3s-stereo.wav",
+  "preset": "default",
+  "wav": 529244,
+  "bytes": 301548,
+  "ratio": 0.5698,
+  "enc_ms": 187,
+  "dec_ms": 22,
+  "exact": true,
+  "verify": "music3s-stereo.default.lacx: ok (132300 "
+ },
+ {
+  "file": "music3s-stereo.wav",
+  "preset": "best",
+  "wav": 529244,
+  "bytes": 301549,
+  "ratio": 0.5698,
+  "enc_ms": 467,
+  "dec_ms": 23,
+  "exact": true,
+  "verify": "music3s-stereo.best.lacx: ok (132300 fra"
+ },
+ {
+  "file": "music12s-mono.wav",
+  "preset": "fast",
+  "wav": 1058444,
+  "bytes": 672070,
+  "ratio": 0.635,
+  "enc_ms": 66,
+  "dec_ms": 32,
+  "exact": true,
+  "verify": "music12s-mono.fast.lacx: ok (529200 fram"
+ },
+ {
+  "file": "music12s-mono.wav",
+  "preset": "default",
+  "wav": 1058444,
+  "bytes": 650023,
+  "ratio": 0.6141,
+  "enc_ms": 278,
+  "dec_ms": 28,
+  "exact": true,
+  "verify": "music12s-mono.default.lacx: ok (529200 f"
+ },
+ {
+  "file": "music12s-mono.wav",
+  "preset": "best",
+  "wav": 1058444,
+  "bytes": 650009,
+  "ratio": 0.6141,
+  "enc_ms": 668,
+  "dec_ms": 28,
+  "exact": true,
+  "verify": "music12s-mono.best.lacx: ok (529200 fram"
+ },
+ {
+  "file": "speech30s.wav",
+  "preset": "fast",
+  "wav": 1920044,
+  "bytes": 1082021,
+  "ratio": 0.5635,
+  "enc_ms": 152,
+  "dec_ms": 34,
+  "exact": true,
+  "verify": "speech30s.fast.lacx: ok (480000 frames, "
+ },
+ {
+  "file": "speech30s.wav",
+  "preset": "default",
+  "wav": 1920044,
+  "bytes": 1069028,
+  "ratio": 0.5568,
+  "enc_ms": 513,
+  "dec_ms": 45,
+  "exact": true,
+  "verify": "speech30s.default.lacx: ok (480000 frame"
+ },
+ {
+  "file": "speech30s.wav",
+  "preset": "best",
+  "wav": 1920044,
+  "bytes": 1069273,
+  "ratio": 0.5569,
+  "enc_ms": 1176,
+  "dec_ms": 47,
+  "exact": true,
+  "verify": "speech30s.best.lacx: ok (480000 frames, "
+ },
+ {
+  "file": "noise10s.wav",
+  "preset": "fast",
+  "wav": 1764044,
+  "bytes": 1766010,
+  "ratio": 1.0011,
+  "enc_ms": 157,
+  "dec_ms": 30,
+  "exact": true,
+  "verify": "noise10s.fast.lacx: ok (441000 frames, 2"
+ },
+ {
+  "file": "noise10s.wav",
+  "preset": "default",
+  "wav": 1764044,
+  "bytes": 1766010,
+  "ratio": 1.0011,
+  "enc_ms": 508,
+  "dec_ms": 28,
+  "exact": true,
+  "verify": "noise10s.default.lacx: ok (441000 frames"
+ },
+ {
+  "file": "noise10s.wav",
+  "preset": "best",
+  "wav": 1764044,
+  "bytes": 1766010,
+  "ratio": 1.0011,
+  "enc_ms": 1148,
+  "dec_ms": 32,
+  "exact": true,
+  "verify": "noise10s.best.lacx: ok (441000 frames, 2"
+ },
+ {
+  "file": "silence10s.wav",
+  "preset": "fast",
+  "wav": 1764044,
+  "bytes": 2010,
+  "ratio": 0.0011,
+  "enc_ms": 47,
+  "dec_ms": 23,
+  "exact": true,
+  "verify": "silence10s.fast.lacx: ok (441000 frames,"
+ },
+ {
+  "file": "silence10s.wav",
+  "preset": "default",
+  "wav": 1764044,
+  "bytes": 2010,
+  "ratio": 0.0011,
+  "enc_ms": 52,
+  "dec_ms": 29,
+  "exact": true,
+  "verify": "silence10s.default.lacx: ok (441000 fram"
+ },
+ {
+  "file": "silence10s.wav",
+  "preset": "best",
+  "wav": 1764044,
+  "bytes": 2010,
+  "ratio": 0.0011,
+  "enc_ms": 50,
+  "dec_ms": 24,
+  "exact": true,
+  "verify": "silence10s.best.lacx: ok (441000 frames,"
+ },
+ {
+  "file": "quiet10s.wav",
+  "preset": "fast",
+  "wav": 1764044,
+  "bytes": 559365,
+  "ratio": 0.3171,
+  "enc_ms": 133,
+  "dec_ms": 34,
+  "exact": true,
+  "verify": "quiet10s.fast.lacx: ok (441000 frames, 2"
+ },
+ {
+  "file": "quiet10s.wav",
+  "preset": "default",
+  "wav": 1764044,
+  "bytes": 513816,
+  "ratio": 0.2913,
+  "enc_ms": 483,
+  "dec_ms": 53,
+  "exact": true,
+  "verify": "quiet10s.default.lacx: ok (441000 frames"
+ },
+ {
+  "file": "quiet10s.wav",
+  "preset": "best",
+  "wav": 1764044,
+  "bytes": 513804,
+  "ratio": 0.2913,
+  "enc_ms": 1056,
+  "dec_ms": 49,
+  "exact": true,
+  "verify": "quiet10s.best.lacx: ok (441000 frames, 2"
+ },
+ {
+  "file": "music3s-stereo-24bit.wav",
+  "preset": "fast",
+  "wav": 864044,
+  "bytes": 625487,
+  "ratio": 0.7239,
+  "enc_ms": 50,
+  "dec_ms": 17,
+  "exact": true,
+  "verify": "music3s-stereo-24bit.fast.lacx: ok (1440"
+ },
+ {
+  "file": "music3s-stereo-24bit.wav",
+  "preset": "default",
+  "wav": 864044,
+  "bytes": 615548,
+  "ratio": 0.7124,
+  "enc_ms": 161,
+  "dec_ms": 21,
+  "exact": true,
+  "verify": "music3s-stereo-24bit.default.lacx: ok (1"
+ },
+ {
+  "file": "music3s-stereo-24bit.wav",
+  "preset": "best",
+  "wav": 864044,
+  "bytes": 615506,
+  "ratio": 0.7124,
+  "enc_ms": 360,
+  "dec_ms": 22,
+  "exact": true,
+  "verify": "music3s-stereo-24bit.best.lacx: ok (1440"
+ }
+]
