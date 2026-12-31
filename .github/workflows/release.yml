@@ -1,0 +1,201 @@
+name: Release
+
+# Self-contained release workflow: tests, builds Windows + Linux binaries,
+# packages archives with checksums, and publishes a GitHub Release.
+# Triggered by pushing a vX.Y.Z tag, or manually from Actions with an existing tag.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and release (e.g. v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Check tag matches Cargo.toml version
+        id: meta
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          tag_version="${TAG#v}"
+          if [ -z "$version" ] || [ "$tag_version" != "$version" ]; then
+            echo "::error::Tag '$TAG' does not match Cargo.toml version '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run test suite
+        run: cargo test --release --locked
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package archive and checksum
+        id: package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          NAME="lacx-${VERSION}-${TARGET}"
+          EXE=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then EXE=".exe"; fi
+
+          mkdir -p "stage/${NAME}/bin"
+          cp "target/${TARGET}/release/lacx${EXE}" "stage/${NAME}/bin/"
+          cp README.md LICENSE SPEC.md RESULTS.md "stage/${NAME}/"
+          {
+            echo "project:        lacx"
+            echo "version:        ${VERSION}"
+            echo "target:         ${TARGET}"
+            echo "source commit:  ${COMMIT}"
+            echo "rustc:          $(rustc --version)"
+            echo "profile:        release (lto = true, codegen-units = 1)"
+          } > "stage/${NAME}/BUILD_INFO.txt"
+
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            ARCHIVE="${NAME}.zip"
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'stage/${NAME}' -DestinationPath '${ARCHIVE}'"
+          else
+            ARCHIVE="${NAME}.tar.gz"
+            tar -czf "$ARCHIVE" -C stage "$NAME"
+          fi
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${ARCHIVE}.sha256" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.sha256 }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare checksums and release notes
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' \
+            | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+
+          cat > ../release-notes.md <<EOF
+          # lacx ${VERSION}
+
+          A small lossless audio codec in Rust, using only the standard library. It reads
+          16-bit or 24-bit PCM WAV, compresses it, and gives back every sample exactly.
+
+          Format version 3 is current; version 1 is frozen and version 2 files still decode.
+          See \`SPEC.md\` for the file format and \`RESULTS.md\` for size and speed measurements.
+
+          ## Highlights
+
+          - Bit-exact lossless decoding with integer math only; per-block CRC32 and
+            whole-audio checksum detect damaged or truncated files.
+          - No external crates — Rust 1.70+ and the standard library only.
+          - Presets: \`fast\`, \`default\`, \`best\`.
+          - 16-bit and 24-bit PCM WAV, 1 to 32 channels, seek points.
+          - CLI (\`encode\`, \`decode\`, \`verify\`), library API, and streaming
+            \`StreamEncoder\` / \`StreamDecoder\`.
+          - Release binaries built with \`lto = true\` and \`codegen-units = 1\`.
+
+          ## Install
+
+          Download the archive for Windows or Linux below, extract it, and put \`bin/lacx\`
+          (or \`bin/lacx.exe\`) on your PATH. To build from source: \`cargo build --release\`.
+          On Windows without the MSVC linker: \`cargo +stable-x86_64-pc-windows-gnu build --release\`.
+
+          ## Usage
+
+          \`\`\`
+          lacx encode [--preset fast|default|best] <in.wav> <out.lacx>
+          lacx decode <in.lacx> <out.wav>
+          lacx verify <in.lacx>
+          \`\`\`
+
+          ## Artifacts
+
+          | Archive | SHA-256 |
+          |---|---|
+          EOF
+          while read -r hash file; do
+            echo "| \`${file}\` | \`${hash}\` |" >> ../release-notes.md
+          done < SHA256SUMS
+          echo "" >> ../release-notes.md
+          echo "Run \`sha256sum -c SHA256SUMS\` to verify the downloads. MIT licensed; see \`LICENSE\`." >> ../release-notes.md
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Release (and tag) already created in the GitHub web UI: attach artifacts and notes.
+            gh release edit "$TAG" --title "lacx $VERSION" --notes-file release-notes.md
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" \
+              --title "lacx $VERSION" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              dist/*
+          fi
