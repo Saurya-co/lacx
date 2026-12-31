@@ -2,7 +2,7 @@ name: Release
 
 # Self-contained release workflow: tests, builds Windows + Linux binaries,
 # packages archives with checksums, and publishes a GitHub Release.
-# Triggered by pushing a vX.Y.Z tag, or manually from Actions with a version tag.
+# Triggered by pushing a vX.Y.Z tag, or manually from Actions with an existing tag.
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version tag to build and release (e.g. v1.1.0)'
+        description: 'Existing tag to build and release (e.g. v1.1.0)'
         required: true
         type: string
 
@@ -23,42 +23,38 @@ jobs:
     name: Validate and test
     runs-on: ubuntu-latest
     steps:
+      # No `ref` override: checks out the tag on a tag push, or the selected
+      # branch on workflow_dispatch, so checkout never fails on a missing tag.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-      - name: Check tag matches Cargo.toml version
+      - name: Resolve tag and version
         id: meta
         env:
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag || '' }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
-          if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null; then
-            git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
-            tag_commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
-            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
-              echo "::error::Tag '$TAG' points to '$tag_commit', not workflow commit '$GITHUB_SHA'"
-              exit 1
-            fi
-          else
-            status=$?
-            if [ "$status" -ne 2 ]; then
-              exit "$status"
-            fi
-          fi
-
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
-          tag_version="${TAG#v}"
+          if [ "$EVENT" = "push" ]; then
+            tag="$REF_NAME"
+          else
+            tag="${INPUT_TAG:-v${version}}"
+          fi
+          tag_version="${tag#v}"
           if [ -z "$version" ] || [ "$tag_version" != "$version" ]; then
-            echo "::error::Tag '$TAG' does not match Cargo.toml version '$version'"
+            echo "::error::Tag '$tag' does not match Cargo.toml version '$version'"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - name: Run test suite
         run: cargo test --release --locked
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
 
   build:
     name: Build ${{ matrix.target }}
@@ -79,10 +75,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.validate.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package archive and checksum
@@ -198,16 +197,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate.outputs.tag }}
           VERSION: ${{ needs.validate.outputs.version }}
-          COMMIT: ${{ github.sha }}
+          SHA: ${{ needs.validate.outputs.sha }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Release (and tag) already created in the GitHub web UI: attach artifacts and notes.
             gh release edit "$TAG" --title "lacx $VERSION" --notes-file release-notes.md
             gh release upload "$TAG" dist/* --clobber
           else
+            # Creates the tag at SHA automatically if it does not exist yet.
             gh release create "$TAG" \
+              --target "$SHA" \
               --title "lacx $VERSION" \
               --notes-file release-notes.md \
-              --target "$COMMIT" \
               dist/*
           fi
