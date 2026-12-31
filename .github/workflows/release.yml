@@ -2,7 +2,7 @@ name: Release
 
 # Self-contained release workflow: tests, builds Windows + Linux binaries,
 # packages archives with checksums, and publishes a GitHub Release.
-# Triggered by pushing a vX.Y.Z tag, or manually from Actions with an existing tag.
+# Triggered by pushing a vX.Y.Z tag, or manually from Actions with a version tag.
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to build and release (e.g. v1.1.0)'
+        description: 'Version tag to build and release (e.g. v1.1.0)'
         required: true
         type: string
 
@@ -25,12 +25,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
       - name: Check tag matches Cargo.toml version
         id: meta
         env:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null; then
+            git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
+            git checkout --detach "refs/tags/$TAG"
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then
+              exit "$status"
+            fi
+          fi
+
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
           tag_version="${TAG#v}"
           if [ -z "$version" ] || [ "$tag_version" != "$version" ]; then
@@ -39,12 +49,14 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - name: Run test suite
         run: cargo test --release --locked
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
 
   build:
     name: Build ${{ matrix.target }}
@@ -65,7 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -80,7 +92,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.validate.outputs.version }}
-          COMMIT: ${{ github.sha }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
         run: |
           set -euo pipefail
           NAME="lacx-${VERSION}-${TARGET}"
@@ -187,6 +199,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.validate.outputs.tag }}
           VERSION: ${{ needs.validate.outputs.version }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             # Release (and tag) already created in the GitHub web UI: attach artifacts and notes.
@@ -196,6 +209,6 @@ jobs:
             gh release create "$TAG" \
               --title "lacx $VERSION" \
               --notes-file release-notes.md \
-              --verify-tag \
+              --target "$COMMIT" \
               dist/*
           fi
