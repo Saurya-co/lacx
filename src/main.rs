@@ -63,7 +63,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let output = codec::encode_with_preset(&w, preset);
+            let output = match codec::try_encode_with_preset(&w, preset) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("{path_in}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             write_out(&rest[1], &output)
         }
         "decode" => {
@@ -74,7 +80,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let output = codec::write_wav(&w);
+            let output = match codec::try_write_wav(&w) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("{path_in}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             write_out(&rest[1], &output)
         }
         _ => match codec::decode(&input) {

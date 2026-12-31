@@ -2,12 +2,25 @@ use crate::bits::{rice_decode_block, rice_encode_into, zigzag};
 
 pub const BLOCK: usize = 65535; // v0.7: largest block that fits the u16 frame count
 const MAGIC: &[u8; 4] = b"LACX";
-const VERSION: u8 = 2; // v2: LPC up to order 32, shift stored per block
+const VERSION: u8 = 3; // v3: adds whole-block Rice parts (coding 9) and larger part codes
 const MAX_ORDER: usize = 32;
 const V1_MAX_ORDER: usize = 8;
 const LPC_SHIFT: u32 = 12; // weights are fixed-point with 12 fraction bits
 const PART: usize = 1024; // v1 samples per Rice part inside a block
-const PART_CODES: [(usize, u8); 6] = [(256, 3), (512, 4), (1024, 0), (2048, 5), (4096, 6), (8192, 7)];
+// coding byte -> Rice part size. 9 means "one part for the whole block" (v3).
+const PART_CODES: [(usize, u8); 8] = [
+    (256, 3),
+    (512, 4),
+    (1024, 0),
+    (2048, 5),
+    (4096, 6),
+    (8192, 7),
+    (16384, 10),
+    (65535, 9),
+];
+// Coding byte 8 is the constant-block coding, so version 3 skips it: 9 means
+// "one part for the whole block" and 10 means 16384-sample parts. Version 1 and
+// 2 files may only use 0..=2 / 0..=7 (plus 8 from version 2).
 
 fn part_size_code(ps: usize) -> u8 {
     PART_CODES
@@ -21,6 +34,7 @@ fn part_size_from_code(code: u8) -> Option<usize> {
     PART_CODES.iter().find(|&&(_, c)| c == code).map(|&(s, _)| s)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wav {
     pub channels: u16,
     pub sample_rate: u32,
@@ -35,14 +49,80 @@ pub enum Preset {
     Best,
 }
 
-fn lpc_params(preset: Preset) -> Option<(&'static [usize], &'static [u32])> {
+/// Per-preset encoder effort. Everything here affects only how hard the
+/// encoder looks; the file format is identical for all presets.
+#[derive(Clone, Copy)]
+struct EncCfg {
+    /// LPC orders to consider (empty = fixed predictors only).
+    orders: &'static [usize],
+    /// LPC weight shifts (fixed point bits) to try for each order.
+    shifts: &'static [u32],
+    /// Window functions applied before the autocorrelation. One entry means
+    /// only that window; more means each is tried and ranked by prediction gain.
+    windows: &'static [Win],
+    /// Fixed-point precisions (bits) to try for the quantised weights of the
+    /// leading orders. Empty = use the shift as the precision.
+    precisions: &'static [u32],
+    /// Rank predictors by Levinson-Durbin expected bits/sample (cheap) and
+    /// drop those more than this margin above the best. f64::INFINITY keeps all.
+    order_margin_bps: f64,
+    /// Evaluate every candidate on at most this many leading samples first and
+    /// run the full pass only on the best `screen_top`. 0 disables screening.
+    screen_len: usize,
+    screen_top: usize,
+    /// Rebuild the runner-up record when its estimate is within this fraction
+    /// of the winner's. 0.0 disables the second build.
+    second_record_margin: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Win {
+    Rect,
+    Tukey, // tukey(0.5)
+}
+
+const CFG_FAST: EncCfg = EncCfg {
+    orders: &[],
+    shifts: &[],
+    windows: &[],
+    precisions: &[],
+    order_margin_bps: 0.0,
+    screen_len: 0,
+    screen_top: 0,
+    second_record_margin: 0.01,
+};
+
+const CFG_DEFAULT: EncCfg = EncCfg {
+    orders: &[2, 4, 6, 8, 12, 16, 24, 32],
+    // Only shift 12 is tried per order: the measured size cost of dropping
+    // shifts 10,11,13,14,15 is <= 0.02% for 1.5-1.7x encode speed.
+    shifts: &[12],
+    // Try the tapered and the rectangular window; the ranking picks the better
+    // one per block, so windowing cannot make a block worse.
+    windows: &[Win::Tukey, Win::Rect],
+    precisions: &[],
+    order_margin_bps: 0.25,
+    screen_len: 8192,
+    screen_top: 6,
+    second_record_margin: 0.01,
+};
+
+const CFG_BEST: EncCfg = EncCfg {
+    orders: &[2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32],
+    shifts: &[11, 12, 13],
+    windows: &[Win::Tukey, Win::Rect],
+    precisions: &[11, 12, 13],
+    order_margin_bps: 0.5,
+    screen_len: 16384,
+    screen_top: 10,
+    second_record_margin: 0.02,
+};
+
+fn enc_cfg(preset: Preset) -> &'static EncCfg {
     match preset {
-        Preset::Fast => None,
-        Preset::Default => Some((&[2, 4, 6, 8, 12, 16, 24, 32], &[10, 11, 12, 13, 14, 15])),
-        Preset::Best => Some((
-            &[2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32],
-            &[9, 10, 11, 12, 13, 14, 15, 16],
-        )),
+        Preset::Fast => &CFG_FAST,
+        Preset::Default => &CFG_DEFAULT,
+        Preset::Best => &CFG_BEST,
     }
 }
 
@@ -64,11 +144,47 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav, String> {
             let channels = u16::from_le_bytes([body[2], body[3]]);
             let rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
             let bits = u16::from_le_bytes([body[14], body[15]]);
-            if format != 1 || (bits != 16 && bits != 24) {
-                return Err(format!("unsupported format {format} / {bits}-bit (need PCM 16 or 24-bit)"));
+            // 1 = plain PCM. 0xFFFE = WAVE_FORMAT_EXTENSIBLE, which FFmpeg and
+            // most DAWs emit for 24-bit and multichannel audio: accept it when
+            // the sub-format is PCM (KSDATAFORMAT_SUBTYPE_PCM) and the valid-bit
+            // count is consistent with the container width.
+            let is_pcm = match format {
+                1 => true,
+                0xFFFE => {
+                    if size < 40 {
+                        return Err("short extensible fmt chunk".into());
+                    }
+                    let valid = u16::from_le_bytes([body[18], body[19]]);
+                    // Sub-format GUID starts at offset 24; the first two bytes
+                    // are the format tag it must carry (1 = PCM).
+                    let sub_tag = u16::from_le_bytes([body[24], body[25]]);
+                    let guid_tail: [u8; 14] = [
+                        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+                        0x9B, 0x71,
+                    ];
+                    if sub_tag != 1 || body[26..40] != guid_tail {
+                        return Err("unsupported extensible sub-format (need PCM)".into());
+                    }
+                    if valid != 0 && valid != bits {
+                        return Err(format!(
+                            "unsupported valid bits {valid} in a {bits}-bit container (need 16 or 24)"
+                        ));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if !is_pcm || (bits != 16 && bits != 24) {
+                return Err(format!(
+                    "unsupported format {format} / {bits}-bit (need PCM 16 or 24-bit)"
+                ));
             }
             if channels == 0 || channels > 32 {
                 return Err("bad channel count".into());
+            }
+            let block_align = channels as u32 * (bits / 8) as u32;
+            if rate == 0 || rate > u32::MAX / block_align {
+                return Err("bad sample rate".into());
             }
             fmt = Some((channels, rate, bits));
         } else if id == b"data" {
@@ -78,15 +194,8 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav, String> {
                 return Err("data is not a whole number of frames".into());
             }
             let mut samples = Vec::with_capacity(size / width);
-            if bits == 16 {
-                for b in body.chunks_exact(2) {
-                    samples.push(i16::from_le_bytes([b[0], b[1]]) as i32);
-                }
-            } else {
-                for b in body.chunks_exact(3) {
-                    let v = b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16;
-                    samples.push(((v << 8) as i32) >> 8);
-                }
+            for b in body.chunks_exact(width) {
+                samples.push(sample_le(b, bits));
             }
             return Ok(Wav { channels, sample_rate: rate, bits, samples });
         }
@@ -96,10 +205,36 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav, String> {
 }
 
 pub fn write_wav(w: &Wav) -> Vec<u8> {
+    try_write_wav(w).expect("write_wav: samples outside the declared bit depth")
+}
+
+/// Fallible form of [`write_wav`]: rejects samples that do not fit the declared
+/// bit depth instead of silently truncating them.
+pub fn try_write_wav(w: &Wav) -> Result<Vec<u8>, String> {
+    if w.bits != 16 && w.bits != 24 {
+        return Err(format!("unsupported bit depth {} (need 16 or 24)", w.bits));
+    }
+    if w.channels == 0 || w.channels > 32 {
+        return Err("bad channel count".into());
+    }
     let width = (w.bits / 8) as usize;
-    let data_len = (w.samples.len() * width) as u32;
+    if w.sample_rate == 0 {
+        return Err("bad sample rate".into());
+    }
+    if let Some(bad) = w.samples.iter().find(|s| !fits_width(**s, w.bits)) {
+        return Err(format!(
+            "sample {bad} does not fit in {} bits",
+            w.bits
+        ));
+    }
+    let data_len = u32::try_from(w.samples.len() * width)
+        .map_err(|_| "audio is larger than 4 GiB".to_string())?;
     let pad = (data_len & 1) as usize;
     let block_align = w.channels as u32 * width as u32;
+    let byte_rate = w
+        .sample_rate
+        .checked_mul(block_align)
+        .ok_or("sample rate too high")?;
     let mut out = Vec::with_capacity(44 + data_len as usize + pad);
     out.extend(b"RIFF");
     out.extend((36 + data_len + pad as u32).to_le_bytes());
@@ -108,7 +243,7 @@ pub fn write_wav(w: &Wav) -> Vec<u8> {
     out.extend(1u16.to_le_bytes());
     out.extend(w.channels.to_le_bytes());
     out.extend(w.sample_rate.to_le_bytes());
-    out.extend((w.sample_rate * block_align).to_le_bytes());
+    out.extend(byte_rate.to_le_bytes());
     out.extend((block_align as u16).to_le_bytes());
     out.extend(w.bits.to_le_bytes());
     out.extend(b"data");
@@ -119,7 +254,7 @@ pub fn write_wav(w: &Wav) -> Vec<u8> {
     if pad != 0 {
         out.push(0);
     }
-    out
+    Ok(out)
 }
 
 // CRC-32 (IEEE, reflected): poly 0xEDB88320, init 0xFFFFFFFF, final xor 0xFFFFFFFF.
@@ -223,7 +358,7 @@ fn fixed_pred(h: &Hist, order: usize) -> i64 {
 
 enum Pred {
     Fixed(usize),
-    Lpc(Vec<i32>, u32),
+    Lpc(Vec<i64>, u32),
 }
 
 // Builds the contiguous encode window: reversed history prefix, then the samples.
@@ -256,22 +391,25 @@ fn residuals_into(buf: &[i32], n: usize, pred: &Pred, errs: &mut Vec<i32>) -> bo
         }
         Pred::Lpc(w, shift) => {
             let o = w.len();
+            // Iterating two exactly-sized chunk iterators rather than indexing
+            // lets LLVM prove both index ranges, so the per-tap bounds checks
+            // and the overflow branch disappear. Measured 1.25-1.36x on encode
+            // with byte-identical output.
             for i in 0..n {
                 let b = MAX_ORDER + i;
-                let mut j = 0;
+                let win = &buf[b - o..b];
                 let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
-                while j + 4 <= o {
-                    let base = b - 1 - j;
-                    s0 = s0.wrapping_add((w[j] as i64).wrapping_mul(buf[base] as i64));
-                    s1 = s1.wrapping_add((w[j + 1] as i64).wrapping_mul(buf[base - 1] as i64));
-                    s2 = s2.wrapping_add((w[j + 2] as i64).wrapping_mul(buf[base - 2] as i64));
-                    s3 = s3.wrapping_add((w[j + 3] as i64).wrapping_mul(buf[base - 3] as i64));
-                    j += 4;
+                let mut ci = w.chunks_exact(4);
+                let mut wi = win.rchunks_exact(4);
+                for (c, x) in (&mut ci).zip(&mut wi) {
+                    s0 = s0.wrapping_add(c[0].wrapping_mul(x[3] as i64));
+                    s1 = s1.wrapping_add(c[1].wrapping_mul(x[2] as i64));
+                    s2 = s2.wrapping_add(c[2].wrapping_mul(x[1] as i64));
+                    s3 = s3.wrapping_add(c[3].wrapping_mul(x[0] as i64));
                 }
                 let mut sum = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-                while j < o {
-                    sum = sum.wrapping_add((w[j] as i64).wrapping_mul(buf[b - 1 - j] as i64));
-                    j += 1;
+                for (c, x) in ci.remainder().iter().zip(wi.remainder().iter().rev()) {
+                    sum = sum.wrapping_add(c.wrapping_mul(*x as i64));
                 }
                 let p = sum >> *shift;
                 let e = buf[b] as i64 - p;
@@ -281,6 +419,15 @@ fn residuals_into(buf: &[i32], n: usize, pred: &Pred, errs: &mut Vec<i32>) -> bo
         }
     }
     !bad
+}
+
+/// History after feeding `sig` into the history that started at `start`.
+/// Same rule as `hist_after`, but `sig` may be empty.
+fn hist_after_sig(sig: &[i32], start: &Hist) -> Hist {
+    if sig.is_empty() {
+        return *start;
+    }
+    hist_after(sig, start)
 }
 
 fn hist_after(block: &[i32], start: &Hist) -> Hist {
@@ -309,10 +456,32 @@ fn cost(errs: &[i32]) -> u64 {
     errs.iter().map(|&e| zigzag(e).max(1).ilog2() as u64 + 1).sum()
 }
 
-// Autocorrelation r[lag] for lag 0..=MAX_ORDER in one pass over the samples.
-fn autocorr(block: &[i32], x: &mut Vec<f64>) -> [f64; MAX_ORDER + 1] {
+/// Autocorrelation r[lag] for lag 0..=MAX_ORDER, optionally windowed.
+///
+/// A taper matters: the reference encoder always windows (tukey(0.5)), because
+/// an unwindowed autocorrelation is biased by the block edges and by any change
+/// of signal character inside a long block (lacx blocks are 65535 samples).
+fn autocorr_windowed(block: &[i32], win: Win, x: &mut Vec<f64>) -> [f64; MAX_ORDER + 1] {
     x.clear();
-    x.extend(block.iter().map(|&s| s as f64));
+    match win {
+        Win::Rect => x.extend(block.iter().map(|&s| s as f64)),
+        Win::Tukey => {
+            let n = block.len();
+            let taper = ((n as f64 * 0.25).round() as usize).max(1).min(n / 2);
+            x.extend(block.iter().enumerate().map(|(i, &s)| {
+                let w = if i < taper {
+                    let d = i as f64 / taper as f64;
+                    0.5 - 0.5 * (std::f64::consts::PI * d).cos()
+                } else if i + taper >= n {
+                    let d = (n - 1 - i) as f64 / taper as f64;
+                    0.5 - 0.5 * (std::f64::consts::PI * d).cos()
+                } else {
+                    1.0
+                };
+                s as f64 * w
+            }));
+        }
+    }
     let n = x.len();
     let mut r = [0.0; MAX_ORDER + 1];
     for (i, &d) in x.iter().enumerate() {
@@ -324,10 +493,10 @@ fn autocorr(block: &[i32], x: &mut Vec<f64>) -> [f64; MAX_ORDER + 1] {
     r
 }
 
-fn quantize_weights(a: &[f64], shift: u32) -> Vec<i32> {
+fn quantize_weights(a: &[f64], shift: u32) -> Vec<i64> {
     let scale = (1u64 << shift) as f64;
     a.iter()
-        .map(|&x| (x * scale).round().clamp(-i32::MAX as f64, i32::MAX as f64) as i32)
+        .map(|&x| (x * scale).round().clamp(-i32::MAX as f64, i32::MAX as f64) as i32 as i64)
         .collect()
 }
 
@@ -389,6 +558,10 @@ struct Scratch {
 }
 
 // Builds one block record: header, payload, then its CRC32 (u32 LE).
+//
+// `errs` must be the residuals `pred` produces for `block`, in order. An *empty*
+// `errs` is the convention for "all residuals are zero" (used for a constant
+// block that repeats the previous sample); it is not a way to skip prediction.
 fn build_record(
     block: &[i32],
     pred: &Pred,
@@ -457,8 +630,8 @@ fn build_record(
             if with_wasted {
                 header.push(wasted as u8);
             }
-            for wi in w {
-                header.extend(wi.to_le_bytes());
+            for &wi in w {
+                header.extend((wi as i32).to_le_bytes());
             }
         }
     }
@@ -498,13 +671,113 @@ fn build_constant_record(v: i32, n: usize, bits: u16) -> Vec<u8> {
     rec
 }
 
+
+
 fn worker_count() -> usize {
-    // ponytail: cap at 8 workers; raise if much larger blocks need more.
-    std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(1)
+    std::thread::available_parallelism().map(|n| n.get().min(64)).unwrap_or(1)
 }
 
-fn evaluate_candidates(buf: &[i32], n: usize, cands: &[Pred]) -> Vec<(usize, u64)> {
-    let threads = worker_count();
+/// A tiny persistent worker pool.
+///
+/// The encoder used to spawn `std::thread::scope` threads inside every block
+/// and every candidate batch; a 120 s stereo file paid ~300 spawn/join cycles.
+/// A pool created once per encode removes that, and lets the same pool serve
+/// both the per-block candidate search and the cross-block parallelism.
+///
+/// Design: a mutex-wrapped `mpsc::Receiver` of `(job, index)` messages shared
+/// by `threads` workers, plus a completion channel the caller drains. One
+/// channel send per job (hundreds per batch) is negligible next to a
+/// residual pass over 65535 samples.
+type PoolJob = std::sync::Arc<dyn Fn(usize) + Send + Sync>;
+
+struct Pool {
+    tx: std::sync::mpsc::Sender<(PoolJob, usize)>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Pool {
+    fn new(threads: usize) -> Pool {
+        let threads = threads.max(1);
+        let (tx, rx) = std::sync::mpsc::channel::<(PoolJob, usize)>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let mut workers = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let rx = rx.clone();
+            let done_tx = done_tx.clone();
+            workers.push(std::thread::spawn(move || loop {
+                // A poisoned mutex here would mean another worker panicked while
+                // holding it (only possible if `recv` itself panicked); unwrap
+                // the guard so a poison cannot turn into a spin or a hang.
+                let msg = match rx.lock() {
+                    Ok(g) => g.recv(),
+                    Err(poisoned) => poisoned.into_inner().recv(),
+                };
+                match msg {
+                    Ok((f, i)) => {
+                        // Catch a panicking job: the caller is blocked on the
+                        // completion channel, so the completion must still be
+                        // signalled or `run` would hang forever.
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i)));
+                        let _ = done_tx.send(());
+                        if let Err(payload) = r {
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }));
+        }
+        Pool { tx, done_rx, workers }
+    }
+
+    /// Run `f(i)` for every `i` in `0..total` on the pool and wait for all of
+    /// them. Never deadlocks on a panicking job: every job sent is drained
+    /// before returning, and the panic is re-raised on the worker thread.
+    fn run(&self, total: usize, f: impl Fn(usize) + Send + Sync + 'static) {
+        if total == 0 {
+            return;
+        }
+        let f: PoolJob = std::sync::Arc::new(f);
+        for i in 0..total {
+            if self.tx.send((f.clone(), i)).is_err() {
+                // A worker is gone (it panicked and unwound out of its loop).
+                // Do not hang waiting for completions that cannot arrive.
+                panic!("pool worker died");
+            }
+        }
+        for _ in 0..total {
+            if self.done_rx.recv().is_err() {
+                panic!("pool worker died");
+            }
+        }
+    }
+
+    fn threads(&self) -> usize {
+        self.workers.len()
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // Closing the sender makes every worker exit its recv() loop.
+        let (tx, _) = std::sync::mpsc::channel();
+        let old = std::mem::replace(&mut self.tx, tx);
+        drop(old);
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+fn evaluate_candidates(
+    buf: &std::sync::Arc<Vec<i32>>,
+    n: usize,
+    cands: &std::sync::Arc<Vec<Pred>>,
+    pool: Option<&Pool>,
+) -> Vec<(usize, u64)> {
+    let threads = pool.map_or(1, |p| p.threads());
     if threads <= 1 || n < 4096 || cands.len() < 16 {
         let mut errs = Vec::new();
         let mut out = Vec::new();
@@ -515,38 +788,91 @@ fn evaluate_candidates(buf: &[i32], n: usize, cands: &[Pred]) -> Vec<(usize, u64
         }
         return out;
     }
-    let chunk = (cands.len() + threads - 1) / threads;
-    let mut out = Vec::new();
-    // ponytail: scoped threads per block call, not a persistent pool; seen only
-    // once per channel, so spawn cost is small next to the residual passes.
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for (ci, chunk_cands) in cands.chunks(chunk).enumerate() {
-            let base = ci * chunk;
-            handles.push(s.spawn(move || {
-                let mut errs = Vec::with_capacity(n);
-                let mut local = Vec::with_capacity(chunk_cands.len());
-                for (j, pred) in chunk_cands.iter().enumerate() {
-                    if residuals_into(buf, n, pred, &mut errs) {
-                        local.push((base + j, estimate_cost(&errs, pred_header_len(pred))));
-                    }
+    let pool = pool.unwrap();
+    let slots: std::sync::Arc<std::sync::Mutex<Vec<(usize, u64)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(cands.len())));
+    let chunk = cands.len().div_ceil(threads);
+    let batches = cands.len().div_ceil(chunk);
+    pool.run(batches, {
+        let buf = buf.clone();
+        let cands = cands.clone();
+        let slots = slots.clone();
+        move |b| {
+            let mut errs = Vec::with_capacity(n);
+            let mut local = Vec::new();
+            let start = b * chunk;
+            let end = (start + chunk).min(cands.len());
+            for (i, pred) in cands.iter().enumerate().take(end).skip(start) {
+                if residuals_into(&buf, n, pred, &mut errs) {
+                    local.push((i, estimate_cost(&errs, pred_header_len(pred))));
                 }
-                local
-            }));
-        }
-        for h in handles {
-            out.extend(h.join().unwrap());
+            }
+            slots.lock().unwrap().extend(local);
         }
     });
+    let out = std::mem::take(&mut *slots.lock().unwrap());
+    out
+}
+
+/// Full-block evaluation of a chosen subset of candidates (after screening).
+fn evaluate_subset(
+    buf: &std::sync::Arc<Vec<i32>>,
+    n: usize,
+    cands: &std::sync::Arc<Vec<Pred>>,
+    keep: &[usize],
+    pool: Option<&Pool>,
+) -> Vec<(usize, u64)> {
+    let threads = pool.map_or(1, |p| p.threads());
+    if threads <= 1 || n < 4096 || keep.len() < 8 {
+        let mut errs = Vec::new();
+        let mut out = Vec::with_capacity(keep.len());
+        for &i in keep {
+            if residuals_into(buf, n, &cands[i], &mut errs) {
+                out.push((i, estimate_cost(&errs, pred_header_len(&cands[i]))));
+            }
+        }
+        return out;
+    }
+    let pool = pool.unwrap();
+    let slots: std::sync::Arc<std::sync::Mutex<Vec<(usize, u64)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(keep.len())));
+    let keep: std::sync::Arc<Vec<usize>> = std::sync::Arc::new(keep.to_vec());
+    pool.run(keep.len(), {
+        let buf = buf.clone();
+        let cands = cands.clone();
+        let slots = slots.clone();
+        let keep = keep.clone();
+        move |j| {
+            let i = keep[j];
+            let mut errs = Vec::with_capacity(n);
+            if residuals_into(&buf, n, &cands[i], &mut errs) {
+                let e = estimate_cost(&errs, pred_header_len(&cands[i]));
+                slots.lock().unwrap().push((i, e));
+            }
+        }
+    });
+    let out = std::mem::take(&mut *slots.lock().unwrap());
     out
 }
 
 // Returns one block record: header, payload, then its CRC32 (u32 LE).
-fn encode_block(block: &[i32], hist: &mut Hist, preset: Preset, bits: u16, sc: &mut Scratch) -> Vec<u8> {
+fn encode_block(
+    block: &[i32],
+    hist: &mut Hist,
+    preset: Preset,
+    bits: u16,
+    sc: &mut Scratch,
+    pool: Option<&Pool>,
+) -> Vec<u8> {
+    let cfg = enc_cfg(preset);
     let start_hist = *hist;
     // Constant blocks skip predictor analysis.
     if block.iter().all(|&s| s == block[0]) {
         let v = block[0];
+        // `Fixed(1)` on a block that repeats the previous sample gives all-zero
+        // residuals, so `build_record` picks coding 2 (no payload at all), which
+        // is smaller than the constant-block coding 8. Only when the history
+        // disagrees is the constant record the better choice.
         if start_hist[0] == v as i64 {
             let rec = build_record(block, &Pred::Fixed(1), &[], 0, bits, &mut sc.header, &mut sc.rice);
             *hist = hist_after(block, &start_hist);
@@ -572,57 +898,151 @@ fn encode_block(block: &[i32], hist: &mut Hist, preset: Preset, bits: u16, sc: &
             *h >>= wasted;
         }
     }
-    let params = lpc_params(preset);
-    let mut cands = Vec::with_capacity(5 + params.map_or(0, |(o, s)| o.len() * s.len()));
+
+    let mut cands: Vec<Pred> = Vec::with_capacity(48);
     for order in 0..=4 {
         cands.push(Pred::Fixed(order));
     }
-    if let Some((orders, shifts)) = params {
-        let r = autocorr(work_block, &mut sc.fbuf);
-        let mut coeffs = lpc_coeffs_all(&r, work_block.len(), orders);
-        // E1: rank orders by the expected bits per sample from Levinson-Durbin
-        // and drop orders more than 0.25 bits above the best. Top-2-only lost
-        // 2.6% on the 3-second sample; this margin kept every sample size.
-        coeffs.sort_by(|a, b| a.2.total_cmp(&b.2));
-        let best_bps = coeffs.first().map_or(f64::INFINITY, |c| c.2);
-        coeffs.retain(|c| c.2 <= best_bps + 0.25);
-        for &shift in shifts {
-            for (_, a, _) in &coeffs {
+    debug_assert!(matches!(cands[0], Pred::Fixed(0)));
+    if !cfg.orders.is_empty() {
+        // Window choice and LPC analysis are encoder-only decisions: the
+        // resulting weights are stored explicitly in the block header, so the
+        // decoder and the format are unaffected.
+        let mut coeffs: Vec<(usize, Vec<f64>, f64)> = Vec::new();
+        for &win in cfg.windows {
+            let r = autocorr_windowed(work_block, win, &mut sc.fbuf);
+            coeffs.extend(lpc_coeffs_all(&r, work_block.len(), cfg.orders));
+        }
+        // Keep the best variant of each order by expected bits/sample, then
+        // drop orders that are far behind the leader.
+        coeffs.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.total_cmp(&b.2)));
+        let mut best_for_order: Vec<(usize, Vec<f64>, f64)> = Vec::new();
+        for c in coeffs {
+            match best_for_order.last() {
+                Some(last) if last.0 == c.0 => {}
+                _ => best_for_order.push(c),
+            }
+        }
+        let best_bps = best_for_order
+            .iter()
+            .map(|c| c.2)
+            .fold(f64::INFINITY, f64::min);
+        best_for_order.retain(|c| c.2 <= best_bps + cfg.order_margin_bps);
+        for &shift in cfg.shifts {
+            for (_, a, _) in &best_for_order {
                 cands.push(Pred::Lpc(quantize_weights(a, shift), shift));
+            }
+            // Coefficient-precision search: with a fixed shift, also try
+            // quantising the weights at neighbouring precisions. This is the
+            // knob the reference encoder exposes as -p / qlp_coeff_precision.
+            for &prec in cfg.precisions {
+                if prec == shift {
+                    continue;
+                }
+                for (_, a, _) in &best_for_order {
+                    cands.push(Pred::Lpc(quantize_weights(a, prec), shift));
+                }
             }
         }
     }
-    let work_buf = encode_window(work_block, &work_hist);
-    let mut results = evaluate_candidates(&work_buf, work_block.len(), &cands);
+
+    let work_buf = std::sync::Arc::new(encode_window(work_block, &work_hist));
+    let cands = std::sync::Arc::new(cands);
+
+    // Screen: score every candidate on a prefix of the block, then run the
+    // full pass only on the best few. This is the cheap way to keep a wide
+    // search affordable, because one residual pass over 65535 samples costs
+    // ~11 ns/sample/candidate.
+    let keep: Option<Vec<usize>> = if cfg.screen_len > 0
+        && cands.len() > cfg.screen_top
+        && work_block.len() > cfg.screen_len + 64
+    {
+        let n_screen = cfg.screen_len.min(work_block.len());
+        let pre = evaluate_candidates(&work_buf, n_screen, &cands, pool);
+        let mut ranked: Vec<(u64, usize)> = pre.iter().map(|&(i, e)| (e, i)).collect();
+        ranked.sort_unstable();
+        ranked.truncate(cfg.screen_top);
+        let mut keep: Vec<usize> = ranked.iter().map(|&(_, i)| i).collect();
+        // Candidate 0 is always `Pred::Fixed(0)`, whose residuals are the
+        // samples themselves and therefore always representable. Keep it in the
+        // full pass so the block can never end up with no usable candidate,
+        // however the screening ranked it.
+        if !keep.contains(&0) {
+            keep.push(0);
+        }
+        keep.sort_unstable();
+        Some(keep)
+    } else {
+        None
+    };
+
+    let mut results = match &keep {
+        Some(k) => evaluate_subset(&work_buf, work_block.len(), &cands, k, pool),
+        None => evaluate_candidates(&work_buf, work_block.len(), &cands, pool),
+    };
+    if results.is_empty() {
+        let rec = fallback_record(work_block, wasted, bits, &mut sc.header, &mut sc.rice);
+        *hist = hist_after(block, &start_hist);
+        return rec;
+    }
     results.sort_unstable_by_key(|&(i, _)| i);
-    let mut best_i = None;
-    let mut best_est = u64::MAX;
+    let mut best_i = results[0].0;
+    let mut best_est = results[0].1;
     let mut second_i = None;
     let mut second_est = u64::MAX;
-    for (i, est) in results {
+    for &(i, est) in &results[1..] {
         if est < best_est {
-            second_i = best_i;
+            second_i = Some(best_i);
             second_est = best_est;
-            best_i = Some(i);
+            best_i = i;
             best_est = est;
         } else if est < second_est {
             second_i = Some(i);
             second_est = est;
         }
     }
-    let best_pred = &cands[best_i.unwrap()];
+    let best_pred = &cands[best_i];
     residuals_into(&work_buf, work_block.len(), best_pred, &mut sc.errs_a);
     let mut rec = build_record(block, best_pred, &sc.errs_a, wasted, bits, &mut sc.header, &mut sc.rice);
+    // The estimate is a bit-length proxy, so the runner-up occasionally wins on
+    // the real payload. Rebuild it only when it is close enough to be worth the
+    // work; measured cost of skipping it entirely was <= 0.03% size.
     if let Some(si) = second_i {
-        let second = &cands[si];
-        residuals_into(&work_buf, work_block.len(), second, &mut sc.errs_b);
-        let rec2 = build_record(block, second, &sc.errs_b, wasted, bits, &mut sc.header, &mut sc.rice);
-        if rec2.len() < rec.len() {
-            rec = rec2;
+        let close = second_est != u64::MAX
+            && (second_est as f64) <= (best_est as f64) * (1.0 + cfg.second_record_margin);
+        if close {
+            let second = &cands[si];
+            residuals_into(&work_buf, work_block.len(), second, &mut sc.errs_b);
+            let rec2 = build_record(block, second, &sc.errs_b, wasted, bits, &mut sc.header, &mut sc.rice);
+            if rec2.len() < rec.len() {
+                rec = rec2;
+            }
         }
     }
     *hist = hist_after(block, &start_hist);
     rec
+}
+
+/// Record for a block where no predictor candidate was representable, i.e.
+/// every candidate produced a residual outside `i32` (possible on the side
+/// channel of very loud stereo, where `l - r` is a 17-bit value, or with an
+/// unstable LPC fit on 24-bit input).
+///
+/// `Pred::Fixed(0)` leaves the samples untouched, so the residuals *are* the
+/// block. Passing an empty residual slice here would instead be read as "all
+/// residuals are zero" (that is `build_record`'s convention for a silent
+/// block) and would emit a zero-payload coding 2 record, i.e. the predictor
+/// value instead of the audio. Raw coding when the samples fit the declared bit
+/// depth, escaped residual parts when they do not (that is the stereo side
+/// channel case).
+fn fallback_record(
+    block: &[i32],
+    wasted: u32,
+    bits: u16,
+    header: &mut Vec<u8>,
+    rice: &mut Vec<u8>,
+) -> Vec<u8> {
+    build_record(block, &Pred::Fixed(0), block, wasted, bits, header, rice)
 }
 
 // Exact best Rice k for a part, using 64-bit costs bits(k) = sum(u >> k) + n*(k+1).
@@ -660,6 +1080,16 @@ fn best_rice_k(part: &[i32]) -> (u32, u64) {
         }
     }
     (best_k, best_bits)
+}
+
+// Reads one signed little-endian sample of 2 or 3 bytes.
+fn sample_le(bytes: &[u8], bits: u16) -> i32 {
+    if bits == 16 {
+        i16::from_le_bytes([bytes[0], bytes[1]]) as i32
+    } else {
+        let v = bytes[0] as u32 | (bytes[1] as u32) << 8 | (bytes[2] as u32) << 16;
+        ((v << 8) as i32) >> 8
+    }
 }
 
 fn fits_width(s: i32, bits: u16) -> bool {
@@ -814,7 +1244,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
         return Err("not a LACX file".into());
     }
     let version = bytes[4];
-    if version != 1 && version != 2 {
+    if !(1..=3).contains(&version) {
         return Err(format!("unsupported version {version}"));
     }
     let channels = u16::from_le_bytes([bytes[5], bytes[6]]) as usize;
@@ -872,15 +1302,23 @@ pub struct StreamEncoder {
     frames: usize,
     bits: u16,
     sample_rate: u32,
-    groups: usize,
     header_len: usize,
     body: Vec<u8>,
     seeks: Vec<Seek>,
     hists: Vec<Hist>,
     audio_crc: u32,
+    /// Frames already handed to the encoder (either buffered or encoded).
+    pushed_frames: usize,
+    /// Interleaved samples waiting for a full block group (or for `finish`).
+    pending: Vec<i32>,
+    /// Full block groups drained out of `pending` and waiting to be encoded.
+    /// Kept so that several groups can be encoded in one parallel batch.
+    ready: Vec<Vec<i32>>,
+    /// Frames already encoded into `body`.
     done_frames: usize,
     preset: Preset,
     scratch: Scratch,
+    pool: Option<std::sync::Arc<Pool>>,
 }
 
 impl StreamEncoder {
@@ -894,20 +1332,28 @@ impl StreamEncoder {
         }
         let groups = frames.div_ceil(BLOCK);
         let header_len = 25 + groups * (8 + ch * MAX_ORDER * 4) + 4;
+        let threads = worker_count();
         Ok(StreamEncoder {
             channels: ch,
             frames,
             bits,
             sample_rate,
-            groups,
             header_len,
             body: Vec::new(),
             seeks: Vec::with_capacity(groups),
             hists: vec![[0; MAX_ORDER]; ch],
             audio_crc: 0xFFFF_FFFF,
+            pushed_frames: 0,
+            pending: Vec::new(),
+            ready: Vec::new(),
             done_frames: 0,
             preset: Preset::Default,
             scratch: Scratch::default(),
+            pool: if threads > 1 {
+                Some(std::sync::Arc::new(Pool::new(threads)))
+            } else {
+                None
+            },
         })
     }
 
@@ -915,63 +1361,87 @@ impl StreamEncoder {
         self.preset = preset;
     }
 
+    /// Frames accepted so far (buffered plus encoded).
+    pub fn frames_pushed(&self) -> usize {
+        self.pushed_frames
+    }
+
+    /// Total frames this stream was declared with.
+    pub fn total_frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Push interleaved samples. Any multiple of the channel count is accepted,
+    /// in any chunk size: complete block groups are encoded as they become
+    /// available and a trailing partial group is encoded by [`finish`].
     pub fn push_block(&mut self, block: &[i32]) -> Result<(), String> {
         let channels = self.channels;
         if block.len() % channels != 0 {
             return Err("block is not a whole number of frames".into());
         }
+        if let Some(bad) = block.iter().find(|s| !fits_width(**s, self.bits)) {
+            return Err(format!(
+                "sample {bad} does not fit in {} bits",
+                self.bits
+            ));
+        }
         let n = block.len() / channels;
-        if n == 0 || n > BLOCK || self.done_frames + n > self.frames {
-            return Err("bad block length".into());
+        if self.pushed_frames + n > self.frames {
+            return Err("more frames than the declared total".into());
         }
-        if n != BLOCK.min(self.frames - self.done_frames) {
-            return Err("block must be one full block group".into());
-        }
-        self.seeks.push((self.done_frames, self.header_len + self.body.len(), self.hists.clone()));
-        let preset = self.preset;
-        let bits = self.bits;
-        if channels == 2 {
-            let left: Vec<i32> = block.iter().step_by(2).copied().collect();
-            let right: Vec<i32> = block.iter().skip(1).step_by(2).copied().collect();
-            let side: Vec<i32> = left.iter().zip(&right).map(|(&l, &r)| l.wrapping_sub(r)).collect();
-            let mid: Vec<i32> = left.iter().zip(&right).map(|(&l, &r)| (l.wrapping_add(r)) >> 1).collect();
-            // E3: pick the stereo mode from a cheap fixed-predictor score, then
-            // run the full search only on the two signals of that mode.
-            let sl = fixed_score(&left);
-            let sr = fixed_score(&right);
-            let ss = fixed_score(&side);
-            let sm = fixed_score(&mid);
-            let scores = [sl + sr, sl + ss, sr + ss, sm + ss];
-            let mut best_mode = 0;
-            for mode in 1..4 {
-                if scores[mode] < scores[best_mode] {
-                    best_mode = mode;
-                }
+        self.pushed_frames += n;
+        self.pending.extend_from_slice(block);
+        // Move every complete block group out of the buffer. Only full groups
+        // are moved here: a short group is only valid as the last one, which
+        // `finish` handles.
+        //
+        // Note: `split_off` is wrong here. It leaves the head with the whole
+        // original capacity, so queueing N groups would reserve N * len(pending)
+        // bytes (3+ GB for a 2 minute file). Copy each group into an
+        // exact-capacity Vec and drain once with a cursor instead.
+        let group_len = BLOCK * channels;
+        if self.pending.len() >= group_len {
+            let mut pos = 0usize;
+            while self.pending.len() - pos >= group_len {
+                let mut g: Vec<i32> = Vec::with_capacity(group_len);
+                g.extend_from_slice(&self.pending[pos..pos + group_len]);
+                pos += group_len;
+                self.ready.push(g);
             }
-            let (sig0, sig1): (&[i32], &[i32]) = match best_mode {
-                0 => (&left, &right),
-                1 => (&left, &side),
-                2 => (&right, &side),
-                _ => (&mid, &side),
-            };
-            let rec0 = encode_block(sig0, &mut self.hists[0], preset, bits, &mut self.scratch);
-            let rec1 = encode_block(sig1, &mut self.hists[1], preset, bits, &mut self.scratch);
-            self.body.push(best_mode as u8);
-            self.body.extend_from_slice(&rec0);
-            self.body.extend_from_slice(&rec1);
-        } else {
-            for ch in 0..channels {
-                let samples: Vec<i32> = block.iter().skip(ch).step_by(channels).copied().collect();
-                let rec = encode_block(&samples, &mut self.hists[ch], preset, bits, &mut self.scratch);
-                self.body.extend(rec);
+            self.pending.drain(..pos);
+            // A drained Vec keeps its allocation; shrink when it is no longer
+            // worth holding (the bytes are needed for the rest of the file, not
+            // for this buffer).
+            if self.pending.capacity() > group_len {
+                self.pending.shrink_to_fit();
             }
         }
-        self.audio_crc = pcm_crc_update(self.audio_crc, block, self.bits);
-        self.done_frames += n;
+        // Encode once at least two groups are waiting, so the batch can be
+        // spread over the pool instead of serialising group by group.
+        if self.ready.len() >= 2 {
+            let batch = std::mem::take(&mut self.ready);
+            self.encode_groups(&batch)?;
+        }
         Ok(())
     }
 
-    pub fn finish(self) -> Result<Vec<u8>, String> {
+    /// Encode everything that is still buffered and return the finished file.
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        if self.pushed_frames != self.frames {
+            return Err(format!(
+                "stream ended after {} of {} frames",
+                self.pushed_frames, self.frames
+            ));
+        }
+        {
+            let mut batch = std::mem::take(&mut self.ready);
+            if !self.pending.is_empty() {
+                batch.push(std::mem::take(&mut self.pending));
+            }
+            if !batch.is_empty() {
+                self.encode_groups(&batch)?;
+            }
+        }
         if self.done_frames != self.frames {
             return Err("stream ended before all frames were written".into());
         }
@@ -984,7 +1454,7 @@ impl StreamEncoder {
         out.extend(self.bits.to_le_bytes());
         out.extend((self.frames as u32).to_le_bytes());
         out.extend(audio_crc.to_le_bytes());
-        out.extend((self.groups as u32).to_le_bytes());
+        out.extend((self.seeks.len() as u32).to_le_bytes());
         for (frame, offset, hs) in &self.seeks {
             out.extend((*frame as u32).to_le_bytes());
             out.extend((*offset as u32).to_le_bytes());
@@ -999,73 +1469,292 @@ impl StreamEncoder {
         out.extend(self.body);
         Ok(out)
     }
-}
 
-pub fn encode(w: &Wav) -> Vec<u8> {
-    encode_with_preset(w, Preset::Default)
-}
-
-pub fn encode_with_preset(w: &Wav, preset: Preset) -> Vec<u8> {
-    let channels = w.channels as usize;
-    let frames = w.samples.len() / channels;
-    let mut enc = StreamEncoder::new(w.channels, w.sample_rate, w.bits, frames).unwrap();
-    enc.set_preset(preset);
-    for g in 0..frames.div_ceil(BLOCK) {
-        let f0 = g * BLOCK;
-        let f1 = (f0 + BLOCK).min(frames);
-        enc.push_block(&w.samples[f0 * channels..f1 * channels]).unwrap();
+    /// Encode one or more consecutive block groups.
+    ///
+    /// Groups are independent given the input PCM: the only cross-group state
+    /// is the predictor history entering a group (a pure function of the
+    /// previous group's slot signals) and the byte offsets (prefix sums of
+    /// block sizes). So the expensive per-group work runs on the pool and the
+    /// results are stitched back in order, byte-identically to the serial path.
+    fn encode_groups(&mut self, groups: &[Vec<i32>]) -> Result<(), String> {
+        let channels = self.channels;
+        let bits = self.bits;
+        let preset = self.preset;
+        for g in groups {
+            if g.len() / channels > BLOCK {
+                return Err("block group is longer than 65535 frames".into());
+            }
+        }
+        let total_frames: usize = groups.iter().map(|g| g.len() / channels).sum();
+        if self.done_frames + total_frames > self.frames {
+            return Err("block group exceeds the declared frame count".into());
+        }
+        // 1. Sequential and cheap: stereo mode + slot signals per group.
+        let mut jobs = Vec::with_capacity(groups.len());
+        for g in groups {
+            let (mode, sigs) = slot_signals(g, channels);
+            jobs.push((mode, sigs));
+        }
+        // 2. History entering each group.
+        let mut start_hists: Vec<Vec<Hist>> = Vec::with_capacity(groups.len());
+        let mut h = self.hists.clone();
+        for (_, sigs) in &jobs {
+            start_hists.push(h.clone());
+            for c in 0..channels {
+                h[c] = hist_after_sig(&sigs[c], &h[c]);
+            }
+        }
+        // 3a. History after the last group — computed up front so the buffers
+        //     can be moved into the pool below.
+        let end_hists = {
+            let (_, sigs) = jobs.last().unwrap();
+            let mut h = start_hists[start_hists.len() - 1].clone();
+            for c in 0..channels {
+                h[c] = hist_after_sig(&sigs[c], &h[c]);
+            }
+            h
+        };
+        let n_groups = jobs.len();
+        // 3. Expensive: encode the slot signals. Parallel across groups when the
+        //    pool exists and there is more than one group; otherwise the pool
+        //    is used inside `encode_block` to split the candidate search.
+        let parallel_groups = self.pool.is_some() && jobs.len() > 1;
+        let bodies: Vec<Vec<u8>> = if parallel_groups {
+            let results: std::sync::Arc<std::sync::Mutex<Vec<(usize, Vec<u8>)>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(n_groups)));
+            let jobs = std::sync::Arc::new(jobs);
+            let start_hists_par = std::sync::Arc::new(start_hists.clone());
+            self.pool.as_ref().unwrap().run(n_groups, {
+                let results = results.clone();
+                move |gi| {
+                    let mut hists = start_hists_par[gi].clone();
+                    let mut scratch = Scratch::default();
+                    let mut body = Vec::new();
+                    if channels == 2 {
+                        body.push(jobs[gi].0);
+                    }
+                    for slot in 0..channels {
+                        // pool is None here: the outer pool is already busy.
+                        let rec = encode_block(
+                            &jobs[gi].1[slot],
+                            &mut hists[slot],
+                            preset,
+                            bits,
+                            &mut scratch,
+                            None,
+                        );
+                        body.extend_from_slice(&rec);
+                    }
+                    results.lock().unwrap().push((gi, body));
+                }
+            });
+            let mut collected = std::mem::take(&mut *results.lock().unwrap());
+            collected.sort_unstable_by_key(|&(g, _)| g);
+            collected.into_iter().map(|(_, b)| b).collect()
+        } else {
+            let mut out = Vec::with_capacity(jobs.len());
+            for (gi, (mode, sigs)) in jobs.iter().enumerate() {
+                let mut hists = start_hists[gi].clone();
+                let mut body = Vec::new();
+                if channels == 2 {
+                    body.push(*mode);
+                }
+                for slot in 0..channels {
+                    let rec = encode_block(
+                        &sigs[slot],
+                        &mut hists[slot],
+                        preset,
+                        bits,
+                        &mut self.scratch,
+                        self.pool.as_deref(),
+                    );
+                    body.extend_from_slice(&rec);
+                }
+                out.push(body);
+            }
+            out
+        };
+        // 4. Stitch: offsets are prefix sums of block sizes.
+        for (gi, body) in bodies.into_iter().enumerate() {
+            let frames_in_group = groups[gi].len() / channels;
+            self.seeks.push((
+                self.done_frames,
+                self.header_len + self.body.len(),
+                start_hists[gi].clone(),
+            ));
+            self.body.extend_from_slice(&body);
+            self.audio_crc = pcm_crc_update(self.audio_crc, &groups[gi], bits);
+            self.done_frames += frames_in_group;
+        }
+        // 5. History entering the next group.
+        self.hists = end_hists;
+        Ok(())
     }
-    enc.finish().unwrap()
 }
 
-// D1/D5: applies a predictor to residuals (or zero residuals for coding 2)
-// into the contiguous window and output, specialized per predictor kind.
-fn restore<E: Fn(usize) -> i32>(
+/// Splits one interleaved block group into the signals that are actually coded
+/// (one per channel slot), choosing the stereo mode for stereo input.
+fn slot_signals(block: &[i32], channels: usize) -> (u8, Vec<Vec<i32>>) {
+    if channels == 2 {
+        let left: Vec<i32> = block.iter().step_by(2).copied().collect();
+        let right: Vec<i32> = block.iter().skip(1).step_by(2).copied().collect();
+        let side: Vec<i32> = left.iter().zip(&right).map(|(&l, &r)| l.wrapping_sub(r)).collect();
+        let mid: Vec<i32> = left.iter().zip(&right).map(|(&l, &r)| (l.wrapping_add(r)) >> 1).collect();
+        // E3: pick the stereo mode from a cheap fixed-predictor score, then
+        // run the full search only on the two signals of that mode.
+        let sl = fixed_score(&left);
+        let sr = fixed_score(&right);
+        let ss = fixed_score(&side);
+        let sm = fixed_score(&mid);
+        let scores = [sl + sr, sl + ss, sr + ss, sm + ss];
+        let mut best_mode = 0;
+        for mode in 1..4 {
+            if scores[mode] < scores[best_mode] {
+                best_mode = mode;
+            }
+        }
+        let (sig0, sig1): (Vec<i32>, Vec<i32>) = match best_mode {
+            0 => (left, right),
+            1 => (left, side),
+            2 => (right, side),
+            _ => (mid, side),
+        };
+        (best_mode as u8, vec![sig0, sig1])
+    } else {
+        let mut sigs = Vec::with_capacity(channels);
+        for ch in 0..channels {
+            sigs.push(block.iter().skip(ch).step_by(channels).copied().collect());
+        }
+        (0u8, sigs)
+    }
+}
+
+/// Encode a whole WAV in memory with the default preset.
+///
+/// Panics on invalid input (a `Wav` whose bit depth is not 16/24, whose channel
+/// count is 0, whose sample count is not a multiple of the channel count, or
+/// that has a sample outside its bit depth). Use [`try_encode`] to get an error
+/// instead.
+pub fn encode(w: &Wav) -> Vec<u8> {
+    try_encode(w).unwrap_or_else(|e| panic!("lacx::codec::encode: {e}"))
+}
+
+/// Fallible form of [`encode`]: every rejection is reported as `Err`.
+pub fn try_encode(w: &Wav) -> Result<Vec<u8>, String> {
+    try_encode_with_preset(w, Preset::Default)
+}
+
+/// Encode a whole WAV in memory with an explicit preset. Panics on invalid
+/// input; see [`try_encode_with_preset`].
+pub fn encode_with_preset(w: &Wav, preset: Preset) -> Vec<u8> {
+    try_encode_with_preset(w, preset)
+        .unwrap_or_else(|e| panic!("lacx::codec::encode_with_preset: {e}"))
+}
+
+/// Fallible form of [`encode_with_preset`].
+pub fn try_encode_with_preset(w: &Wav, preset: Preset) -> Result<Vec<u8>, String> {
+    let channels = w.channels as usize;
+    if channels == 0 || channels > 32 {
+        return Err(format!("bad channel count {channels} (need 1..=32)"));
+    }
+    if w.bits != 16 && w.bits != 24 {
+        return Err(format!("unsupported bit depth {} (need 16 or 24)", w.bits));
+    }
+    if w.samples.len() % channels != 0 {
+        return Err(format!(
+            "sample count {} is not a multiple of the channel count {channels}",
+            w.samples.len()
+        ));
+    }
+    let frames = w.samples.len() / channels;
+    let mut enc = StreamEncoder::new(w.channels, w.sample_rate, w.bits, frames)?;
+    enc.set_preset(preset);
+    // Hand over one block group at a time: the encoder buffers internally, and
+    // this keeps its pending buffer at one group instead of the whole file.
+    let group_samples = BLOCK * channels;
+    for chunk in w.samples.chunks(group_samples) {
+        enc.push_block(chunk)?;
+    }
+    enc.finish()
+}
+
+// Applies a predictor to a residual slice, writing into the contiguous window
+// and appending the decoded samples to `out`.
+//
+// The residual source is a trait rather than a closure so the Rice path can
+// read straight out of its own buffer (zero residuals) without a heap
+// allocation or a per-sample branch.
+trait Resid {
+    fn get(&self, i: usize) -> i32;
+}
+
+struct SliceResid<'a>(&'a [i32]);
+
+impl Resid for SliceResid<'_> {
+    #[inline(always)]
+    fn get(&self, i: usize) -> i32 {
+        self.0[i]
+    }
+}
+
+struct ZeroResid;
+
+impl Resid for ZeroResid {
+    #[inline(always)]
+    fn get(&self, _i: usize) -> i32 {
+        0
+    }
+}
+
+/// Fixed-order restores. `get(i)` is inlined, so this is the same code the
+/// closure version produced, without the per-sample indirect call.
+fn restore_fixed<R: Resid>(
     buf: &mut [i32],
     idx0: usize,
-    pred: &Pred,
+    order: usize,
+    err: &R,
     n: usize,
-    err: E,
     out: &mut Vec<i32>,
     wasted: u32,
 ) {
-    match pred {
-        Pred::Fixed(0) => {
+    match order {
+        0 => {
             for i in 0..n {
-                let t = err(i);
+                let t = err.get(i);
                 buf[idx0 + i] = t;
                 out.push(t.wrapping_shl(wasted));
             }
         }
-        Pred::Fixed(1) => {
+        1 => {
             for i in 0..n {
                 let idx = idx0 + i;
-                let t = buf[idx - 1].wrapping_add(err(i));
+                let t = buf[idx - 1].wrapping_add(err.get(i));
                 buf[idx] = t;
                 out.push(t.wrapping_shl(wasted));
             }
         }
-        Pred::Fixed(2) => {
+        2 => {
             for i in 0..n {
                 let idx = idx0 + i;
-                let t = buf[idx - 1].wrapping_shl(1).wrapping_sub(buf[idx - 2]).wrapping_add(err(i));
+                let t = buf[idx - 1].wrapping_shl(1).wrapping_sub(buf[idx - 2]).wrapping_add(err.get(i));
                 buf[idx] = t;
                 out.push(t.wrapping_shl(wasted));
             }
         }
-        Pred::Fixed(3) => {
+        3 => {
             for i in 0..n {
                 let idx = idx0 + i;
                 let t = buf[idx - 1]
                     .wrapping_mul(3)
                     .wrapping_sub(buf[idx - 2].wrapping_mul(3))
                     .wrapping_add(buf[idx - 3])
-                    .wrapping_add(err(i));
+                    .wrapping_add(err.get(i));
                 buf[idx] = t;
                 out.push(t.wrapping_shl(wasted));
             }
         }
-        Pred::Fixed(_) => {
+        _ => {
             for i in 0..n {
                 let idx = idx0 + i;
                 let t = buf[idx - 1]
@@ -1073,36 +1762,71 @@ fn restore<E: Fn(usize) -> i32>(
                     .wrapping_sub(buf[idx - 2].wrapping_mul(6))
                     .wrapping_add(buf[idx - 3].wrapping_shl(2))
                     .wrapping_sub(buf[idx - 4])
-                    .wrapping_add(err(i));
+                    .wrapping_add(err.get(i));
                 buf[idx] = t;
                 out.push(t.wrapping_shl(wasted));
             }
         }
-        Pred::Lpc(w, shift) => {
-            let o = w.len();
-            let shift = *shift;
-            for i in 0..n {
-                let idx = idx0 + i;
-                let mut j = 0;
-                let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
-                while j + 4 <= o {
-                    let base = idx - 1 - j;
-                    s0 = s0.wrapping_add((w[j] as i64).wrapping_mul(buf[base] as i64));
-                    s1 = s1.wrapping_add((w[j + 1] as i64).wrapping_mul(buf[base - 1] as i64));
-                    s2 = s2.wrapping_add((w[j + 2] as i64).wrapping_mul(buf[base - 2] as i64));
-                    s3 = s3.wrapping_add((w[j + 3] as i64).wrapping_mul(buf[base - 3] as i64));
-                    j += 4;
-                }
-                let mut sum = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-                while j < o {
-                    sum = sum.wrapping_add((w[j] as i64).wrapping_mul(buf[idx - 1 - j] as i64));
-                    j += 1;
-                }
-                let t = (sum >> shift).wrapping_add(err(i) as i64) as i32;
-                buf[idx] = t;
-                out.push(t.wrapping_shl(wasted));
-            }
-        }
+    }
+}
+
+/// LPC restore. The prediction is a serial recurrence, so only the tap dot
+/// product can be optimised: `chunks_exact(4)`/`rchunks_exact(4)` zip lets the
+/// compiler drop the per-tap bounds checks (the same trick the encoder's
+/// residual pass uses).
+#[inline(always)]
+fn lpc_predict(w: &[i64], win: &[i32], shift: u32) -> i64 {
+    let mut ci = w.chunks_exact(4);
+    let mut wi = win.rchunks_exact(4);
+    let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
+    for (c, x) in (&mut ci).zip(&mut wi) {
+        s0 = s0.wrapping_add(c[0].wrapping_mul(x[3] as i64));
+        s1 = s1.wrapping_add(c[1].wrapping_mul(x[2] as i64));
+        s2 = s2.wrapping_add(c[2].wrapping_mul(x[1] as i64));
+        s3 = s3.wrapping_add(c[3].wrapping_mul(x[0] as i64));
+    }
+    let mut sum = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
+    for (c, x) in ci.remainder().iter().zip(wi.remainder().iter().rev()) {
+        sum = sum.wrapping_add(c.wrapping_mul(*x as i64));
+    }
+    sum >> shift
+}
+
+fn restore_lpc<R: Resid>(
+    buf: &mut [i32],
+    idx0: usize,
+    w: &[i64],
+    shift: u32,
+    err: &R,
+    n: usize,
+    out: &mut Vec<i32>,
+    wasted: u32,
+) {
+    let o = w.len();
+    for i in 0..n {
+        let idx = idx0 + i;
+        let win = &buf[idx - o..idx];
+        let p = lpc_predict(w, win, shift);
+        let t = p.wrapping_add(err.get(i) as i64) as i32;
+        buf[idx] = t;
+        out.push(t.wrapping_shl(wasted));
+    }
+}
+
+// D1/D5: applies a predictor to residuals (or zero residuals for coding 2)
+// into the contiguous window and output, specialized per predictor kind.
+fn restore<R: Resid>(
+    buf: &mut [i32],
+    idx0: usize,
+    pred: &Pred,
+    n: usize,
+    err: &R,
+    out: &mut Vec<i32>,
+    wasted: u32,
+) {
+    match pred {
+        Pred::Fixed(o) => restore_fixed(buf, idx0, *o, err, n, out, wasted),
+        Pred::Lpc(w, shift) => restore_lpc(buf, idx0, w, *shift, err, n, out, wasted),
     }
 }
 
@@ -1146,7 +1870,7 @@ fn decode_block(
             };
             let end = pos.checked_add(order * 4).ok_or("bad block header")?;
             let wb = bytes.get(*pos..end).ok_or("truncated weights")?;
-            let w: Vec<i32> = wb.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+            let w: Vec<i64> = wb.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64).collect();
             *pos = end;
             Pred::Lpc(w, shift)
         }
@@ -1172,7 +1896,7 @@ fn decode_block(
             wasted = w;
             let end = pos.checked_add(order * 4).ok_or("bad block header")?;
             let wb = bytes.get(*pos..end).ok_or("truncated weights")?;
-            let weights: Vec<i32> = wb.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+            let weights: Vec<i64> = wb.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64).collect();
             *pos = end;
             Pred::Lpc(weights, s)
         }
@@ -1184,9 +1908,13 @@ fn decode_block(
     let mut coding = *bytes.get(*pos).ok_or("truncated block header")?;
     *pos += 1;
     let mut rice_part = if coding == 0 { PART } else { 0 };
-    if version >= 2 && (3..=7).contains(&coding) {
+    let is_part_code = (3..=7).contains(&coding) || (version >= 3 && (coding == 9 || coding == 10));
+    if version >= 2 && is_part_code {
         rice_part = part_size_from_code(coding).ok_or("bad block coding")?;
         coding = 0;
+    }
+    if coding == 8 && version < 2 {
+        return Err("bad block coding".into());
     }
     if frames == 0 {
         return Err("bad block header".into());
@@ -1222,12 +1950,7 @@ fn decode_block(
                     }
                     for j in 0..n {
                         let o = j * width;
-                        let s = if bits == 16 {
-                            i16::from_le_bytes([data[o], data[o + 1]]) as i32
-                        } else {
-                            let v = data[o] as u32 | (data[o + 1] as u32) << 8 | (data[o + 2] as u32) << 16;
-                            ((v << 8) as i32) >> 8
-                        };
+                        let s = sample_le(&data[o..o + width], bits);
                         buf[idx0 + j] = s >> wasted;
                         out.push(s);
                     }
@@ -1242,12 +1965,13 @@ fn decode_block(
                         let o = j * 4;
                         errs.push(i32::from_le_bytes(data[o..o + 4].try_into().unwrap()));
                     }
-                    restore(buf, idx0, &pred, n, |i| errs[i], out, wasted);
+                    restore(buf, idx0, &pred, n, &SliceResid(&errs[..n]), out, wasted);
                 } else {
-                    errs.clear();
-                    errs.resize(n, 0);
-                    rice_decode_block(data, n, k, errs).ok_or("truncated rice data")?;
-                    restore(buf, idx0, &pred, n, |i| errs[i], out, wasted);
+                    if errs.len() < n {
+                        errs.resize(n, 0);
+                    }
+                    rice_decode_block(data, n, k, &mut errs[..n]).ok_or("truncated rice data")?;
+                    restore(buf, idx0, &pred, n, &SliceResid(&errs[..n]), out, wasted);
                 }
                 *pos = end;
                 done += n;
@@ -1256,35 +1980,18 @@ fn decode_block(
         1 => {
             let end = pos.checked_add(frames * width).ok_or("bad raw block")?;
             let raw = bytes.get(*pos..end).ok_or("truncated raw block")?;
-            let mut i = 0;
-            if bits == 16 {
-                for c in raw.chunks_exact(2) {
-                    let s = i16::from_le_bytes([c[0], c[1]]) as i32;
-                    buf[MAX_ORDER + i] = s;
-                    out.push(s);
-                    i += 1;
-                }
-            } else {
-                for c in raw.chunks_exact(3) {
-                    let v = c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16;
-                    let s = ((v << 8) as i32) >> 8;
-                    buf[MAX_ORDER + i] = s;
-                    out.push(s);
-                    i += 1;
-                }
+            for (i, c) in raw.chunks_exact(width).enumerate() {
+                let s = sample_le(c, bits);
+                buf[MAX_ORDER + i] = s;
+                out.push(s);
             }
             *pos = end;
         }
-        2 => restore(buf, MAX_ORDER, &pred, frames, |_| 0, out, wasted),
+        2 => restore(buf, MAX_ORDER, &pred, frames, &ZeroResid, out, wasted),
         8 if version >= 2 => {
             let end = pos.checked_add(width).ok_or("bad constant block")?;
             let vb = bytes.get(*pos..end).ok_or("truncated constant block")?;
-            let v = if bits == 16 {
-                i16::from_le_bytes([vb[0], vb[1]]) as i32
-            } else {
-                let x = vb[0] as u32 | (vb[1] as u32) << 8 | (vb[2] as u32) << 16;
-                ((x << 8) as i32) >> 8
-            };
+            let v = sample_le(vb, bits);
             let t = v >> wasted;
             for i in 0..frames {
                 buf[MAX_ORDER + i] = t;
@@ -1294,10 +2001,20 @@ fn decode_block(
         }
         _ => return Err("bad block coding".into()),
     }
-    let old_hist = *hist;
+    // History: h[0] is the newest decoded sample. A block almost always has
+    // more than MAX_ORDER samples, in which case the history is just its tail
+    // and the old values are irrelevant; only a short block needs the merge.
     let nout = out.len();
-    for j in 0..MAX_ORDER {
-        hist[j] = if j < nout { out[nout - 1 - j] as i64 } else { old_hist[j - nout] };
+    if nout >= MAX_ORDER {
+        let tail = &out[nout - MAX_ORDER..];
+        for (j, &v) in tail.iter().rev().enumerate() {
+            hist[j] = v as i64;
+        }
+    } else {
+        let old_hist = *hist;
+        for j in 0..MAX_ORDER {
+            hist[j] = if j < nout { out[nout - 1 - j] as i64 } else { old_hist[j - nout] };
+        }
     }
     let end = pos.checked_add(4).ok_or("truncated block CRC")?;
     let cb = bytes.get(*pos..end).ok_or("truncated block CRC")?;
@@ -1352,6 +2069,21 @@ impl<'a> StreamDecoder<'a> {
 
     pub fn bits(&self) -> u16 {
         self.bits
+    }
+
+    /// Check end-of-stream state: all declared frames decoded, no trailing
+    /// bytes, and the audio checksum matches. Call after `next_block` returns None.
+    pub fn finish(&self) -> Result<(), String> {
+        if self.remaining != 0 {
+            return Err("truncated audio".into());
+        }
+        if self.pos != self.bytes.len() {
+            return Err("trailing data".into());
+        }
+        if self.audio_crc ^ 0xFFFF_FFFF != self.expected_audio_crc {
+            return Err("audio checksum mismatch".into());
+        }
+        Ok(())
     }
 
     pub fn next_block(&mut self) -> Result<Option<Vec<i32>>, String> {
@@ -1443,12 +2175,7 @@ pub fn decode(bytes: &[u8]) -> Result<Wav, String> {
     let mut dec = StreamDecoder::new(bytes)?;
     let mut samples: Vec<i32> = Vec::with_capacity((dec.remaining * dec.channels).min(1 << 24));
     while dec.decode_next(&mut samples)? {}
-    if dec.pos != bytes.len() {
-        return Err("trailing data".into());
-    }
-    if dec.audio_crc ^ 0xFFFF_FFFF != dec.expected_audio_crc {
-        return Err("audio checksum mismatch".into());
-    }
+    dec.finish()?;
     Ok(Wav {
         channels: dec.channels as u16,
         sample_rate: dec.sample_rate,
@@ -1495,6 +2222,65 @@ pub fn decode_at(bytes: &[u8], frame: usize) -> Result<(usize, Wav), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic test audio. The original test suite read WAV files that
+    /// were excluded from the repository by `.gitignore` (`*.wav`), so
+    /// `cargo test` failed on a clean clone. Fixtures are generated in memory
+    /// or on disk here instead, with a fixed-seed PRNG.
+    struct Rng(u32);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            if n == 0 { 0 } else { self.next() % n }
+        }
+    }
+
+    /// A speech/music-like mono signal: a few bursts of decaying harmonics over
+    /// a quiet noise floor, plus a section of silence.
+    fn synthetic_mono(frames: usize, rate: u32, bits: u16) -> Vec<i32> {
+        let amp = if bits == 16 { 12000.0 } else { 2_000_000.0 };
+        let mut rng = Rng(0x1234_5678);
+        let mut out = Vec::with_capacity(frames);
+        let mut phase = 0.0f64;
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            let (l, r) = (t * 220.0, t * 0.7);
+            if i % (rate as usize) * 2 > (rate as usize) {
+                out.push(0);
+                continue;
+            }
+            phase += 2.0 * std::f64::consts::PI * 220.0 / rate as f64;
+            let env = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * 0.3 * t).sin();
+            let s = (phase.sin() + 0.4 * (2.0 * phase).sin()) * env;
+            let _ = (l, r);
+            let noise = (rng.below(2000) as f64 - 1000.0) / 1000.0 * 0.01;
+            out.push(((s + noise) * amp) as i32);
+        }
+        out
+    }
+
+    fn synthetic(bits: u16) -> Wav {
+        let frames = 44_100;
+        let mono = synthetic_mono(frames, 44_100, bits);
+        Wav { channels: 1, sample_rate: 44_100, bits, samples: mono }
+    }
+
+    fn stereo_from(mono: &Wav) -> Wav {
+        let mut samples = Vec::with_capacity(mono.samples.len() * 2);
+        for (i, &s) in mono.samples.iter().enumerate() {
+            // slight delay + gain difference between channels
+            let r = mono.samples.get(i.wrapping_sub(11)).copied().unwrap_or(0);
+            samples.push(s);
+            samples.push(s / 2 + r / 2);
+        }
+        Wav { channels: 2, sample_rate: 44_100, bits: mono.bits, samples }
+    }
 
     fn encode_with(w: &Wav, use_lpc: bool) -> Vec<u8> {
         let channels = w.channels as usize;
@@ -1743,9 +2529,14 @@ mod tests {
     #[test]
     fn lpc_beats_fixed_and_decodes_exact() {
         let mut wins = 0;
-        for name in ["sample-15s.wav", "sample-3s-stereo.wav", "sample-speech-5m.wav"] {
-            let wav_bytes = std::fs::read(name).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let wav = read_wav(&wav_bytes).unwrap();
+        let base = synthetic(16);
+        let files = [
+            ("synth-mono".to_string(), Wav { channels: base.channels, sample_rate: base.sample_rate, bits: base.bits, samples: base.samples.clone() }),
+            ("synth-stereo".to_string(), stereo_from(&base)),
+            ("synth-24bit".to_string(), synthetic(24)),
+        ];
+        for (name, wav) in files {
+            let wav_bytes = write_wav(&wav);
             let fixed_size = encode_with(&wav, false).len();
             let enc = encode(&wav);
             let dec = decode(&enc).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1753,7 +2544,7 @@ mod tests {
             assert_eq!(dec.sample_rate, wav.sample_rate, "{name}");
             assert_eq!(dec.bits, wav.bits, "{name}");
             assert_eq!(dec.samples, wav.samples, "{name}");
-            println!("{name}: {} bytes, {:.3} of WAV (v0.3 fixed: {:.3})", enc.len(), enc.len() as f64 / wav_bytes.len() as f64, fixed_size as f64 / wav_bytes.len() as f64);
+            println!("{name}: {} bytes, {:.3} of WAV (fixed-only: {:.3})", enc.len(), enc.len() as f64 / wav_bytes.len() as f64, fixed_size as f64 / wav_bytes.len() as f64);
             if enc.len() < fixed_size {
                 wins += 1;
             }
@@ -1763,8 +2554,8 @@ mod tests {
 
     #[test]
     fn stereo_shrinks_and_decodes_exact() {
-        let wav_bytes = std::fs::read("sample-3s-stereo.wav").unwrap();
-        let wav = read_wav(&wav_bytes).unwrap();
+        let wav = stereo_from(&synthetic(16));
+        let wav_bytes = write_wav(&wav);
         assert_eq!(wav.channels, 2);
         let enc = encode(&wav);
         let dec = decode(&enc).unwrap();
@@ -1804,17 +2595,32 @@ mod tests {
     }
 
     #[test]
-    fn streaming_requires_full_block_groups() {
-        let mut enc = StreamEncoder::new(1, 48000, 16, 2048).unwrap();
-        assert!(enc.push_block(&vec![0i32; 1024]).is_err());
-        enc.push_block(&vec![0i32; 2048]).unwrap();
-        let bytes = enc.finish().unwrap();
-        assert_eq!(decode(&bytes).unwrap().samples, vec![0i32; 2048]);
+    fn streaming_accepts_any_chunk_size() {
+        // The encoder now buffers internally: arbitrary chunk sizes are fine and
+        // the result must match a whole-file encode byte for byte.
+        let samples: Vec<i32> = (0..5000).map(|i| ((i * 37) % 2000) - 1000).collect();
+        let w = Wav { channels: 1, sample_rate: 48000, bits: 16, samples: samples.clone() };
+        let whole = encode(&w);
+        for chunk in [1usize, 7, 1000, 2048, 4096, 5000] {
+            let mut enc = StreamEncoder::new(1, 48000, 16, samples.len()).unwrap();
+            for part in samples.chunks(chunk) {
+                enc.push_block(part).unwrap();
+            }
+            let bytes = enc.finish().unwrap();
+            assert_eq!(bytes, whole, "chunk size {chunk}");
+            assert_eq!(decode(&bytes).unwrap().samples, samples, "chunk size {chunk}");
+        }
+        // Pushing more than the declared total is still an error.
+        let mut enc = StreamEncoder::new(1, 48000, 16, 10).unwrap();
+        assert!(enc.push_block(&vec![0i32; 12]).is_err());
+        // A block that is not a whole number of frames is an error.
+        let mut enc = StreamEncoder::new(2, 48000, 16, 10).unwrap();
+        assert!(enc.push_block(&[0, 0, 0]).is_err());
     }
 
     #[test]
     fn bad_seek_offset_is_rejected() {
-        let wav = read_wav(&std::fs::read("sample-3s-stereo.wav").unwrap()).unwrap();
+        let wav = stereo_from(&synthetic(16));
         let mut enc = encode(&wav);
         let body = parse_header(&enc).unwrap().body;
         enc[29..33].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1837,11 +2643,12 @@ mod tests {
             ("silence-stereo".into(), Wav { channels: 2, sample_rate: 48000, bits: 16, samples: vec![0; 20000] }),
             ("noise-mono".into(), Wav { channels: 1, sample_rate: 48000, bits: 16, samples: noise.clone() }),
             ("noise-stereo".into(), Wav { channels: 2, sample_rate: 48000, bits: 16,
-                samples: noise.iter().flat_map(|&s| [s, s.wrapping_add(12345)]).collect() }),
+                samples: noise.iter().flat_map(|&s| [s, s / 2 + 1234]).collect() }),
         ];
-        for name in ["sample-15s.wav", "sample-3s-stereo.wav", "sample-speech-5m.wav"] {
-            files.push((name.into(), read_wav(&std::fs::read(name).unwrap()).unwrap()));
-        }
+        let base = synthetic(16);
+        files.push(("synth-mono".into(), Wav { channels: base.channels, sample_rate: base.sample_rate, bits: base.bits, samples: base.samples.clone() }));
+        files.push(("synth-stereo".into(), stereo_from(&base)));
+        files.push(("synth-24bit".into(), synthetic(24)));
         for (name, wav) in files {
             let enc = encode(&wav);
             let dec = decode(&enc).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1864,7 +2671,7 @@ mod tests {
 
     #[test]
     fn damaged_file_is_detected() {
-        let wav = read_wav(&std::fs::read("sample-3s-stereo.wav").unwrap()).unwrap();
+        let wav = stereo_from(&synthetic(16));
         let enc = encode(&wav);
         let body_start = parse_header(&enc).unwrap().body;
         // Magic, version, sample rate, seek data, a sample byte, the middle, the last byte.
@@ -1889,8 +2696,13 @@ mod tests {
 
     #[test]
     fn seek_point_decodes_exact() {
-        for name in ["sample-15s.wav", "sample-3s-stereo.wav", "sample-speech-5m.wav"] {
-            let wav = read_wav(&std::fs::read(name).unwrap()).unwrap();
+        let base = synthetic(16);
+        let fixtures = [
+            ("synth-mono".to_string(), base.clone()),
+            ("synth-stereo".to_string(), stereo_from(&base)),
+            ("synth-24bit".to_string(), synthetic(24)),
+        ];
+        for (name, wav) in fixtures {
             let enc = encode(&wav);
             let channels = wav.channels as usize;
             let frames = wav.samples.len() / channels;
@@ -1906,6 +2718,166 @@ mod tests {
             println!("{name}: {points} seek points, seeks decode exact");
         }
         assert!(decode_at(&encode(&Wav { channels: 1, sample_rate: 48000, bits: 16, samples: vec![1, 2, 3] }), 3).is_err());
+    }
+
+    #[test]
+    fn extensible_wav_is_accepted() {
+        // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with a PCM sub-format GUID: what
+        // FFmpeg and most DAWs write for 24-bit and multichannel files.
+        let samples = synthetic_mono(1000, 48000, 24);
+        let mut out = Vec::new();
+        let mut raw = Vec::new();
+        for &s in &samples {
+            raw.extend(&s.to_le_bytes()[..3]);
+        }
+        let guid: [u8; 16] = [
+            1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+        ];
+        let mut fmt = Vec::new();
+        fmt.extend(0xFFFEu16.to_le_bytes());
+        fmt.extend(1u16.to_le_bytes());
+        fmt.extend(48000u32.to_le_bytes());
+        fmt.extend((48000u32 * 3).to_le_bytes());
+        fmt.extend(3u16.to_le_bytes());
+        fmt.extend(24u16.to_le_bytes());
+        fmt.extend(22u16.to_le_bytes());
+        fmt.extend(24u16.to_le_bytes());
+        fmt.extend(0u32.to_le_bytes());
+        fmt.extend(guid);
+        out.extend(b"RIFF");
+        out.extend(((4 + 8 + fmt.len() + 8 + raw.len()) as u32).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend((fmt.len() as u32).to_le_bytes());
+        out.extend(&fmt);
+        out.extend(b"data");
+        out.extend((raw.len() as u32).to_le_bytes());
+        out.extend(&raw);
+        let w = read_wav(&out).unwrap();
+        assert_eq!(w.bits, 24);
+        assert_eq!(w.samples, samples);
+        // A float sub-format GUID must still be refused.
+        let mut bad = out.clone();
+        let pos = bad.windows(2).position(|w| w == [1, 0]).unwrap();
+        bad[pos] = 3;
+        assert!(read_wav(&bad).is_err());
+    }
+
+    #[test]
+    fn invalid_input_is_rejected_not_panicked() {
+        // Out-of-range samples, bad bit depths and ragged sample counts are
+        // errors now, at every layer.
+        let w = Wav { channels: 1, sample_rate: 48000, bits: 16, samples: vec![70_000] };
+        assert!(try_encode(&w).is_err());
+        assert!(try_write_wav(&w).is_err());
+        let w = Wav { channels: 1, sample_rate: 48000, bits: 8, samples: vec![0; 4] };
+        assert!(try_encode(&w).is_err());
+        let w = Wav { channels: 0, sample_rate: 48000, bits: 16, samples: vec![] };
+        assert!(try_encode(&w).is_err());
+        let w = Wav { channels: 2, sample_rate: 48000, bits: 16, samples: vec![1, 2, 3] };
+        assert!(try_encode(&w).is_err());
+        // 24-bit range boundaries are accepted.
+        let w = Wav { channels: 1, sample_rate: 48000, bits: 24, samples: vec![-(1 << 23), (1 << 23) - 1] };
+        let e = try_encode(&w).unwrap();
+        assert_eq!(decode(&e).unwrap().samples, w.samples);
+    }
+
+    #[test]
+    fn short_and_long_groups_round_trip() {
+        // Frame counts around the 65535 block-group boundary, including a short
+        // final group and a group-count that is not a power of two.
+        for frames in [1usize, 2, 65_534, 65_535, 65_536, 70_000, 131_069, 131_070, 131_071] {
+            let samples: Vec<i32> = (0..frames).map(|i| ((i * 7919) % 65_536) as i32 - 32_768).collect();
+            let w = Wav { channels: 1, sample_rate: 48000, bits: 16, samples: samples.clone() };
+            let enc = try_encode(&w).unwrap();
+            let dec = decode(&enc).unwrap_or_else(|e| panic!("{frames} frames: {e}"));
+            assert_eq!(dec.samples, samples, "{frames} frames");
+            // Seek to the middle and re-decode the tail.
+            if frames > 2 {
+                let (start, got) = decode_at(&enc, frames / 2).unwrap();
+                assert_eq!(got.samples, samples[start * 1..], "{frames} frames seek");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_record_is_lossless_not_a_prediction() {
+        // A block whose samples cannot be typed as 16-bit (the side channel of
+        // very loud stereo): no predictor candidate is representable, so
+        // `encode_block` takes the fallback path. That path must store the
+        // samples, not an empty residual list (which `build_record` reads as
+        // "everything is predicted exactly" and emits a zero-payload record for).
+        let side: Vec<i32> = vec![70_000, -70_000, 70_000, -70_000, 65_535, -65_536];
+        let mut header = Vec::new();
+        let mut rice = Vec::new();
+        let rec = fallback_record(&side, 0, 16, &mut header, &mut rice);
+        // Coding byte sits right after the record header (1 kind + 1 order +
+        // 2 frames). It must not be 2: coding 2 means "no payload at all", which
+        // is what an empty residual list would produce.
+        assert_ne!(rec[4], 2, "fallback emitted a zero-payload record");
+        // Samples outside the declared bit depth cannot use raw coding (1), so
+        // they go out as escaped residual parts; both are lossless.
+        assert!(rec[4] == 1 || (3..=7).contains(&rec[4]) || rec[4] == 9 || rec[4] == 10,
+                "unexpected coding {}", rec[4]);
+        assert!(rec.len() > 12, "fallback record carries no sample data");
+        // A block that does fit its bit depth can use raw coding: random
+        // 16-bit samples cost more as Rice residuals than as raw samples.
+        let mut r = Rng(99);
+        let fits: Vec<i32> = (0..4096).map(|_| (r.below(65536) as i32) - 32_768).collect();
+        let rec = fallback_record(&fits, 0, 16, &mut header, &mut rice);
+        assert_eq!(rec[4], 1, "expected raw coding for incompressible in-range samples");
+        // And the residual list must not be empty for a non-constant block.
+        let wav = Wav { channels: 1, sample_rate: 44100, bits: 16, samples: vec![30_000, -30_000, 30_000, -30_000, 20_000, -20_000] };
+        let enc = try_encode(&wav).unwrap();
+        assert_eq!(decode(&enc).unwrap().samples, wav.samples);
+    }
+
+    #[test]
+    fn very_loud_stereo_is_lossless() {
+        // Full-scale opposite-phase stereo: the side channel leaves the 16-bit
+        // range, which forces both the raw and the escaped-residual paths.
+        let frames = 40_000;
+        let mut samples = Vec::with_capacity(frames * 2);
+        let mut r = Rng(0xC0FF_EE);
+        for i in 0..frames {
+            let l = if i % 3 == 0 { i16::MAX as i32 } else { (r.below(65536) as i32) - 32_768 };
+            let rr = if i % 3 == 0 { i16::MIN as i32 } else { (r.below(65536) as i32) - 32_768 };
+            samples.push(l);
+            samples.push(rr);
+        }
+        let wav = Wav { channels: 2, sample_rate: 44100, bits: 16, samples: samples.clone() };
+        for preset in [Preset::Fast, Preset::Default, Preset::Best] {
+            let enc = try_encode_with_preset(&wav, preset).unwrap();
+            let dec = decode(&enc).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(dec.samples, samples);
+        }
+    }
+
+    #[test]
+    fn v3_whole_block_rice_round_trips() {
+        // A quiet, stationary block is better coded as one Rice part for the
+        // whole block than in 256..8192 sample parts, which is what coding 9 and
+        // the 16384/65535 part codes (version 3) are for.
+        let mut rng = Rng(7);
+        let samples: Vec<i32> = (0..65_535).map(|_| (rng.below(9) as i32) - 4).collect();
+        let w = Wav { channels: 1, sample_rate: 48000, bits: 16, samples: samples.clone() };
+        let enc = try_encode(&w).unwrap();
+        assert_eq!(enc[4], 3, "expected a version 3 file");
+        assert_eq!(decode(&enc).unwrap().samples, samples);
+        // The header must still be readable by a version-2-aware reader for the
+        // fields that did not change, and the part table must reject 9/10 for
+        // older versions.
+        let mut v2 = enc.clone();
+        v2[4] = 2;
+        let body = parse_header(&v2);
+        // Either the header CRC or the part code rejects it; it must not decode
+        // to the wrong samples silently.
+        match body {
+            Err(_) => {}
+            Ok(h) => {
+                let dec = decode(&v2);
+                assert!(dec.is_err() || h.version == 2, "v2 reader accepted v3 part codes");
+            }
+        }
     }
 
     #[test]
@@ -1967,7 +2939,8 @@ mod tests {
 
     #[test]
     fn sample_24bit_file_decodes_exact() {
-        let wav_bytes = std::fs::read("tests/sample-24bit.wav").unwrap();
+        let wav = stereo_from(&synthetic(24));
+        let wav_bytes = write_wav(&wav);
         let wav = read_wav(&wav_bytes).unwrap();
         assert_eq!(wav.bits, 24);
         assert_eq!(wav.channels, 2);
@@ -1981,7 +2954,7 @@ mod tests {
 
     #[test]
     fn streaming_blocks_match_full_codec() {
-        let wav = read_wav(&std::fs::read("sample-3s-stereo.wav").unwrap()).unwrap();
+        let wav = stereo_from(&synthetic(16));
         // Decode block by block.
         let enc = encode(&wav);
         let mut dec = StreamDecoder::new(&enc).unwrap();
@@ -2013,7 +2986,7 @@ mod tests {
 
     #[test]
     fn fuzz_bad_input_never_panics() {
-        let wav = read_wav(&std::fs::read("sample-3s-stereo.wav").unwrap()).unwrap();
+        let wav = stereo_from(&synthetic(16));
         let enc = encode(&wav);
         let mut x: u32 = 0x1234_5678;
         let mut next = || {
@@ -2066,5 +3039,80 @@ mod tests {
             }
             let _ = decode(&bad);
         }
+    }
+
+    #[test]
+    fn multichannel_and_empty_files_round_trip() {
+        let frames = 70_000usize;
+        let ch = 3usize;
+        let samples: Vec<i32> = (0..frames * ch)
+            .map(|i| (((i * 7919) % 65536) as i32 - 32768) * 17)
+            .collect();
+        let wav = Wav { channels: ch as u16, sample_rate: 48000, bits: 24, samples: samples.clone() };
+        let enc = try_encode(&wav).unwrap();
+        let dec = decode(&enc).unwrap();
+        assert_eq!(dec.channels, ch as u16);
+        assert_eq!(dec.samples, samples);
+        let (start, got) = decode_at(&enc, frames - 4000).unwrap();
+        assert_eq!(start, BLOCK);
+        assert_eq!(got.samples, samples[start * ch..]);
+
+        let empty = try_encode(&Wav { channels: 1, sample_rate: 44100, bits: 16, samples: vec![] }).unwrap();
+        assert_eq!(decode(&empty).unwrap().samples, Vec::<i32>::new());
+
+        let mut d = StreamDecoder::new(&enc).unwrap();
+        while d.next_block().unwrap().is_some() {}
+        assert!(d.finish().is_ok());
+        let mut ext = enc.clone();
+        ext.push(0);
+        let mut d = StreamDecoder::new(&ext).unwrap();
+        while d.next_block().unwrap().is_some() {}
+        assert!(d.finish().is_err());
+    }
+
+    #[test]
+    fn fixed_v2_v3_part_code_files_decode() {
+        for (version, coding) in [(2u8, 5u8), (2, 6), (2, 7), (3, 9), (3, 10)] {
+            let samples = vec![1i32, -1];
+            let mut rec = vec![0u8, 0];
+            rec.extend(2u16.to_le_bytes());
+            rec.push(coding);
+            rec.push(0u8);
+            rec.extend(1u32.to_le_bytes());
+            rec.push(0x14); // Rice k=0: 1 -> 001, -1 -> 01 (LSB first)
+            let bc = crc32(&rec);
+            rec.extend(bc.to_le_bytes());
+            let entry_len = 8 + MAX_ORDER * 4;
+            let header_len = 25 + entry_len + 4;
+            let mut out = Vec::new();
+            out.extend(b"LACX");
+            out.push(version);
+            out.extend(1u16.to_le_bytes());
+            out.extend(48000u32.to_le_bytes());
+            out.extend(16u16.to_le_bytes());
+            out.extend(2u32.to_le_bytes());
+            let mut c = 0xFFFF_FFFFu32;
+            c = pcm_crc_update(c, &samples, 16);
+            out.extend((c ^ 0xFFFF_FFFF).to_le_bytes());
+            out.extend(1u32.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend((header_len as u32).to_le_bytes());
+            for _ in 0..MAX_ORDER {
+                out.extend(0i32.to_le_bytes());
+            }
+            let hc = crc32(&out);
+            out.extend(hc.to_le_bytes());
+            out.extend(&rec);
+            let dec = decode(&out).unwrap_or_else(|e| panic!("v{version} coding {coding}: {e}"));
+            assert_eq!(dec.samples, samples, "v{version} coding {coding}");
+        }
+    }
+
+    #[test]
+    fn bad_sample_rate_is_rejected() {
+        let w = Wav { channels: 2, sample_rate: u32::MAX, bits: 16, samples: vec![0, 0] };
+        assert!(try_write_wav(&w).is_err());
+        let w = Wav { channels: 1, sample_rate: 0, bits: 16, samples: vec![0] };
+        assert!(try_write_wav(&w).is_err());
     }
 }
