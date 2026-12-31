@@ -65,14 +65,17 @@ Block-by-block streaming is available with `codec::StreamEncoder` and
 cargo test
 ```
 
-The sample files are `sample-3s-stereo.wav`, `sample-12s.wav`,
-`sample-15s.wav`, `sample-speech-5m.wav`, and `tests/sample-24bit.wav`.
-Tests check that every file decodes back to the exact input samples, and that
-damaged or random input returns an error and never crashes the decoder.
+The suite generates its own audio fixtures in memory (a deterministic
+synthetic signal plus the version 1 and version 2 reference files), so it runs
+on a clean clone with no sample WAVs present. Tests check that every fixture
+decodes back to the exact input samples, that version 1 and version 2 files
+still decode, and that damaged or random input returns an error and never
+crashes the decoder.
 
 ## Files
 
-- `SPEC.md`: the LACX file format, versions 1 and 2. Version 1 is frozen.
+- `SPEC.md`: the LACX file format, versions 1, 2 and 3. Version 1 is frozen;
+  version 3 is current.
 - `RESULTS.md`: size measurements for each version.
 - `plan.md`: the project plan.
 

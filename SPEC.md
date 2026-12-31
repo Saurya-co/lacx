@@ -1,9 +1,10 @@
-# LACX file format, versions 1 and 2
+# LACX file format, versions 1, 2 and 3
 
 This document describes the `lacx` file format. A decoder written from this
 document alone must give back the same samples as the encoder put in.
-Version 1 is frozen at lacx v1.0. Version 2 is the current format; it uses
-the same rules as version 1 except for the changes in section 7.
+Version 1 is frozen at lacx v1.0. Version 2 uses the same rules as version 1
+except for the changes in section 7. Version 3 is the current format; it uses
+the same rules as version 2 except for the changes in section 8.
 
 ## 1. Conventions
 
@@ -293,9 +294,10 @@ Rules:
   computed in i64 and `>>` is an arithmetic shift. Fixed predictors and the
   residual update rules are the same as in section 4.1.
 
-The encoder uses LPC orders 2, 4, 6, 8, 12, 16, 24 and 32, and shifts 10 to
-15 (the `best` preset tries more orders and shifts 9..16). Decoders must accept
-any LPC order 1..=32 and any shift 1..=24.
+The encoder uses LPC orders 2, 4, 6, 8, 12, 16, 24 and 32 with shift 12 in
+the `default` preset (the `best` preset tries more orders, shifts 11..13 and
+weight precisions 11..13). Decoders must accept any LPC order 1..=32 and any
+shift 1..=24.
 
 Version 2 also defines two predictor kinds that carry a wasted-bits count:
 
@@ -364,7 +366,60 @@ kinds 2 and 3, coding 8 and part kinds 31 and 32 are version 2 only.
 - Version 2 supports 16-bit and 24-bit PCM, 1 to 32 channels, block length
   1 to 65535 frames, fixed order 0 to 4, LPC order 1 to 32, LPC shift 1 to
   24, Rice part sizes in section 7.3, and Rice parameter `k` 0 to 30.
-- A decoder must reject any format version other than 1 or 2.
-- A version 2 decoder must still read version 1 files with the version 1
+- A decoder that implements versions 1 and 2 must reject any other version.
+  A version 3 decoder must still read version 1 files with the version 1
   seek history width, implicit LPC shift 12, and fixed 1024-sample Rice
-  parts.
+  parts, and version 2 files with everything in this section.
+
+## 8. Version 3
+
+Version 3 keeps the file layout, header fields, checksums, block groups,
+stereo modes and predictor rules of version 2. It changes only the set of Rice
+part sizes a block may declare:
+
+1. The version byte at offset 4 is `3`.
+2. The coding byte accepts two further values (section 8.1).
+
+Everything else, including the 32-value seek history, the per-block LPC shift,
+the wasted-bits byte, constant blocks and residual kinds 31 and 32, is
+unchanged from version 2.
+
+### 8.1 Coding byte
+
+The version 2 coding byte keeps its meaning, and version 3 adds:
+
+```
+value   meaning
+9       Rice parts, part size = the whole block (one part for all n frames)
+10      Rice parts, part size 16384 samples
+```
+
+Coding value 8 stays the constant block, so 9 and 10 are the next free values.
+For a block of `n` frames:
+
+- coding 9 has exactly one part, which covers all `n` frames.
+- coding 10 behaves like any other part size: each part covers
+  `min(16384, remaining)` frames, and the part list continues until `n` frames
+  are covered.
+
+A part of either kind is byte-for-byte the same as a version 2 part: a 1-byte
+`k` (0..=30 Rice, 31 raw samples, 32 escaped residuals), a 4-byte little-endian
+payload length, then the payload. Coding values 3..=7 still mean part sizes
+256, 512, 2048, 4096 and 8192, and 0 still means 1024.
+
+Why: a whole-block part pays the 5-byte part header once instead of once per
+1024 samples (a 65535-frame block with a stationary residual saves ~315 bytes),
+and 16384-sample parts sit between 8192 and "the whole block" for signals whose
+statistics drift. Nothing about decoding changes, which is why the version byte
+is the only other difference.
+
+### 8.2 Limits and compatibility
+
+- Version 3 supports everything version 2 supports, with Rice part sizes
+  256, 512, 1024, 2048, 4096, 8192, 16384 and the whole block.
+- A version 1 or version 2 decoder must reject version 3 files. It will: the
+  version byte is checked before the body is read (section 7.4).
+- A version 3 decoder reads version 1 and version 2 files exactly as before.
+  In a version 1 or version 2 file, coding values 9 and 10 remain invalid.
+- Coding value 8 is not re-used for a part size in any version, because
+  version 2 gave it to constant blocks.
